@@ -4,8 +4,9 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HardDrive, FolderOpen, Loader2, Square } from 'lucide-react';
+import { Loader2, Square } from 'lucide-react';
 import { AnalyzerToolbar, TargetOption } from './components/AnalyzerToolbar';
+import { DiskOverviewView, OverviewDiskItem } from './components/DiskOverviewView';
 import { TreemapCanvasView } from './components/TreemapCanvasView';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { LargestFilesView } from './components/LargestFilesView';
@@ -35,7 +36,9 @@ export default function App() {
   const isNative = useMemo(() => isTauriDesktop(), []);
 
   const [volumes, setVolumes] = useState<VolumeInfo[]>([]);
-  const [targetValue, setTargetValue] = useState<string>(isNative ? '' : 'preset:macos');
+  const [isLoadingVolumes, setIsLoadingVolumes] = useState<boolean>(isNative);
+  const [targetValue, setTargetValue] = useState<string>('overview');
+  const [selectedOverviewDiskId, setSelectedOverviewDiskId] = useState<string | null>(null);
   const [customTargets, setCustomTargets] = useState<TargetOption[]>([]);
 
   const [macosRoot, setMacosRoot] = useState<DiskNode>(DRIVE_PRESETS.macos.root);
@@ -47,16 +50,14 @@ export default function App() {
   const [scanProgress, setScanProgress] = useState<ScanProgressPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const [viewPath, setViewPath] = useState<string>(
-    isNative ? '' : DRIVE_PRESETS.macos.root.path
-  );
+  const [viewPath, setViewPath] = useState<string>('');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState<string>('');
   const [maxDepth, setMaxDepth] = useState<number>(5);
-  const [colorMode, setColorMode] = useState<ColorMode>('classic');
+  const [colorMode, setColorMode] = useState<ColorMode>('category');
   const [viewMode, setViewMode] = useState<ViewMode>('treemap');
   const [showInspector, setShowInspector] = useState<boolean>(true);
-  const [isDark, setIsDark] = useState<boolean>(true);
+  const [isDark, setIsDark] = useState<boolean>(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const userDrilledDuringScanRef = useRef<boolean>(false);
@@ -69,12 +70,102 @@ export default function App() {
   // Discover real machine disks when running inside Tauri v2 desktop window
   useEffect(() => {
     if (!isNative) return;
+    setIsLoadingVolumes(true);
     listSystemVolumes()
-      .then((vols) => setVolumes(vols))
+      .then((vols) => {
+        setVolumes(vols);
+        if (vols.length > 0) {
+          setSelectedOverviewDiskId((prev) => prev ?? vols[0].mountPoint);
+        }
+      })
       .catch((err) => {
         setErrorBanner(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        setIsLoadingVolumes(false);
       });
   }, [isNative]);
+
+  const overviewDisks: OverviewDiskItem[] = useMemo(() => {
+    if (isNative) {
+      const realDisks: OverviewDiskItem[] = volumes.map((vol) => {
+        const used = Math.max(0, vol.totalBytes - vol.freeBytes);
+        return {
+          id: vol.mountPoint,
+          name: vol.name,
+          mountPoint: vol.mountPoint,
+          subtitle: vol.mountPoint,
+          totalBytes: vol.totalBytes,
+          freeBytes: vol.freeBytes,
+          usedBytes: used,
+          isScanned: Boolean(scannedTreeMap[vol.mountPoint]),
+        };
+      });
+
+      const customFolders: OverviewDiskItem[] = customTargets.map((ct) => {
+        const cached = scannedTreeMap[ct.value];
+        const size = cached?.size ?? 0;
+        return {
+          id: ct.value,
+          name: cached?.name ?? ct.label,
+          mountPoint: ct.value,
+          subtitle: '自定义扫描目录',
+          totalBytes: size,
+          freeBytes: 0,
+          usedBytes: size,
+          isScanned: Boolean(cached),
+        };
+      });
+
+      return [...realDisks, ...customFolders];
+    }
+
+    const presetDisks: OverviewDiskItem[] = [
+      {
+        id: 'preset:windows',
+        name: DRIVE_PRESETS.windows.label,
+        mountPoint: 'C:\\',
+        subtitle: DRIVE_PRESETS.windows.osName,
+        totalBytes: DRIVE_PRESETS.windows.totalCapacityBytes,
+        freeBytes: DRIVE_PRESETS.windows.freeBytes,
+        usedBytes: Math.max(
+          0,
+          DRIVE_PRESETS.windows.totalCapacityBytes - DRIVE_PRESETS.windows.freeBytes
+        ),
+        isScanned: true,
+      },
+      {
+        id: 'preset:macos',
+        name: 'Macintosh HD (/)',
+        mountPoint: '/',
+        subtitle: DRIVE_PRESETS.macos.osName,
+        totalBytes: DRIVE_PRESETS.macos.totalCapacityBytes,
+        freeBytes: DRIVE_PRESETS.macos.freeBytes,
+        usedBytes: Math.max(
+          0,
+          DRIVE_PRESETS.macos.totalCapacityBytes - DRIVE_PRESETS.macos.freeBytes
+        ),
+        isScanned: true,
+      },
+    ];
+
+    const browserFolders: OverviewDiskItem[] = customTargets.map((ct) => {
+      const tree = scannedTreeMap[ct.value];
+      const size = tree?.size ?? 0;
+      return {
+        id: ct.value,
+        name: tree?.name ?? ct.label,
+        mountPoint: tree?.path ?? ct.label,
+        subtitle: '本地导入文件夹',
+        totalBytes: size,
+        freeBytes: 0,
+        usedBytes: size,
+        isScanned: true,
+      };
+    });
+
+    return [...presetDisks, ...browserFolders];
+  }, [isNative, volumes, customTargets, scannedTreeMap]);
 
   const runNativeScan = useCallback(
     async (pathToScan: string, skipCachesOverride?: boolean) => {
@@ -136,12 +227,18 @@ export default function App() {
   const handleToggleSkipDevCaches = useCallback(() => {
     const next = !skipDevCaches;
     setSkipDevCaches(next);
-    if (isNative && targetValue && !targetValue.startsWith('preset:')) {
+    if (
+      isNative &&
+      targetValue &&
+      targetValue !== 'overview' &&
+      !targetValue.startsWith('preset:')
+    ) {
       void runNativeScan(targetValue, next);
     }
   }, [isNative, runNativeScan, skipDevCaches, targetValue]);
 
   const activeDriveRoot: DiskNode | null = useMemo(() => {
+    if (!targetValue || targetValue === 'overview') return null;
     if (targetValue === 'preset:macos') return macosRoot;
     if (targetValue === 'preset:windows') return windowsRoot;
     return scannedTreeMap[targetValue] ?? null;
@@ -208,38 +305,52 @@ export default function App() {
       return customTargets;
     }
     return [
-      { value: 'preset:macos', label: 'macOS 示例盘 (Macintosh HD)' },
-      { value: 'preset:windows', label: 'Windows 示例盘 (C:)' },
+      { value: 'preset:windows', label: 'Windows (C:) (Win11 示例)' },
+      { value: 'preset:macos', label: 'Macintosh HD (macOS 示例)' },
       ...customTargets,
     ];
   }, [isNative, customTargets]);
 
-  const handleSelectTarget = (val: string) => {
-    if (!val) return;
+  const handleNavigateOverview = useCallback(() => {
     setErrorBanner(null);
-    if (isNative) {
-      if (scannedTreeMap[val] && !isScanning) {
-        setTargetValue(val);
-        setViewPath(scannedTreeMap[val].path);
-        setSelectedNodeId(null);
-      } else {
-        void runNativeScan(val);
-      }
-      return;
-    }
+    setTargetValue('overview');
+    setSelectedNodeId(null);
+  }, []);
 
-    setTargetValue(val);
-    const nextTree =
-      val === 'preset:macos'
-        ? macosRoot
-        : val === 'preset:windows'
-          ? windowsRoot
-          : scannedTreeMap[val];
-    if (nextTree) {
-      setViewPath(nextTree.path);
-      setSelectedNodeId(null);
-    }
-  };
+  const handleSelectTarget = useCallback(
+    (val: string) => {
+      if (!val || val === 'overview') {
+        handleNavigateOverview();
+        return;
+      }
+      setErrorBanner(null);
+      setSelectedOverviewDiskId(val);
+
+      if (isNative) {
+        if (scannedTreeMap[val] && !isScanning) {
+          setTargetValue(val);
+          setViewPath(scannedTreeMap[val].path);
+          setSelectedNodeId(null);
+        } else {
+          void runNativeScan(val);
+        }
+        return;
+      }
+
+      setTargetValue(val);
+      const nextTree =
+        val === 'preset:macos'
+          ? macosRoot
+          : val === 'preset:windows'
+            ? windowsRoot
+            : scannedTreeMap[val];
+      if (nextTree) {
+        setViewPath(nextTree.path);
+        setSelectedNodeId(null);
+      }
+    },
+    [handleNavigateOverview, isNative, isScanning, macosRoot, runNativeScan, scannedTreeMap, windowsRoot]
+  );
 
   const handlePickFolder = async () => {
     setErrorBanner(null);
@@ -322,7 +433,7 @@ export default function App() {
       if (viewMode !== 'treemap') setViewMode('treemap');
       return;
     }
-    // If drilling into a deep directory beyond initial 7-level snapshot in Tauri, scan it on demand
+    // If drilling into a deep directory beyond initial 32-level export in Tauri, scan it on demand
     if (isNative && (!node.children || node.children.length === 0) && node.size > 0) {
       setCustomTargets((prev) =>
         prev.some((p) => p.value === node.path)
@@ -339,7 +450,11 @@ export default function App() {
   };
 
   const handleNavigateUp = () => {
-    if (breadcrumbs.length <= 1) return;
+    if (!targetValue || targetValue === 'overview') return;
+    if (breadcrumbs.length <= 1) {
+      handleNavigateOverview();
+      return;
+    }
     const parent = breadcrumbs[breadcrumbs.length - 2];
     if (isScanning) {
       userDrilledDuringScanRef.current = parent.path !== activeDriveRoot?.path;
@@ -390,8 +505,10 @@ export default function App() {
     }
   };
 
+  const isOverview = !targetValue || targetValue === 'overview';
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-[#EEF1F6] dark:bg-[#111319] text-slate-800 dark:text-slate-100 overflow-hidden">
       <input
         ref={folderInputRef}
         type="file"
@@ -418,9 +535,12 @@ export default function App() {
         isDark={isDark}
         volumes={volumes}
         onSelectTarget={handleSelectTarget}
+        onNavigateOverview={handleNavigateOverview}
         onPickFolder={handlePickFolder}
         onRescan={() => {
-          if (isNative && targetValue) void runNativeScan(targetValue);
+          if (isNative && targetValue && targetValue !== 'overview') {
+            void runNativeScan(targetValue);
+          }
         }}
         onToggleSkipDevCaches={handleToggleSkipDevCaches}
         onNavigateBreadcrumb={handleDrillDown}
@@ -438,11 +558,11 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="h-8 px-3 bg-amber-500/10 dark:bg-amber-500/12 border-b border-amber-500/25 flex items-center justify-between gap-3 text-xs shrink-0"
+          className="h-8 px-3 bg-blue-50/95 dark:bg-blue-500/12 border-b border-blue-200/80 dark:border-blue-500/25 flex items-center justify-between gap-3 text-xs shrink-0"
         >
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <Loader2 className="w-3.5 h-3.5 text-amber-500 animate-spin shrink-0" aria-hidden="true" />
-            <span className="font-semibold text-slate-900 dark:text-amber-200 whitespace-nowrap shrink-0">
+            <Loader2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 animate-spin shrink-0" aria-hidden="true" />
+            <span className="font-semibold text-blue-800 dark:text-blue-200 whitespace-nowrap shrink-0">
               正在扫描…
             </span>
             {scanProgress && (
@@ -493,79 +613,26 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Desktop Viewport — Renders Treemap Live as Snapshots Stream In */}
+      {/* Main Desktop Viewport */}
       <main className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-        {!viewRoot ? (
-          isScanning ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-              <Loader2 className="w-6 h-6 text-amber-500 animate-spin" aria-hidden="true" />
-              <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
-                正在读取目录结构，实时分区图即将呈现…
-              </p>
-            </div>
-          ) : (
-            /* Native Desktop Launch Screen: Select Disk or Directory to Scan */
-            <div className="flex-1 flex flex-col items-center justify-center p-6 overflow-y-auto">
-              <div className="w-full max-w-xl space-y-5">
-                <div className="text-center">
-                  <h1 className="text-lg font-bold text-slate-900 dark:text-white">
-                    TinyDisk 磁盘空间分析
-                  </h1>
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    点击下方磁盘分区或指定任意目录即可开始实时流式空间树图扫描
-                  </p>
-                </div>
-
-                {volumes.length > 0 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {volumes.map((vol) => {
-                      const used = Math.max(0, vol.totalBytes - vol.freeBytes);
-                      const usedPct =
-                        vol.totalBytes > 0
-                          ? Math.min(100, (used / vol.totalBytes) * 100)
-                          : 0;
-                      return (
-                        <button
-                          key={vol.mountPoint}
-                          type="button"
-                          onClick={() => void runNativeScan(vol.mountPoint)}
-                          className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-amber-500/60 text-left transition-colors cursor-pointer"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <HardDrive className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
-                            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                              {vol.name}
-                            </span>
-                          </div>
-                          <div className="mt-2.5 h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                            <div
-                              style={{ width: `${usedPct}%` }}
-                              className="h-full bg-amber-500"
-                            />
-                          </div>
-                          <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                            <span>已用 {formatBytes(used, 0)}</span>
-                            <span>剩余 {formatBytes(vol.freeBytes, 0)}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    onClick={handlePickFolder}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors cursor-pointer"
-                  >
-                    <FolderOpen className="w-4 h-4" aria-hidden="true" />
-                    <span>浏览并选择文件夹…</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )
+        {isOverview ? (
+          <DiskOverviewView
+            disks={overviewDisks}
+            selectedDiskId={selectedOverviewDiskId}
+            showInspector={showInspector}
+            skipDevCaches={skipDevCaches}
+            isLoadingVolumes={isLoadingVolumes}
+            onSelectDisk={(diskId) => setSelectedOverviewDiskId(diskId)}
+            onEnterDisk={handleSelectTarget}
+            onPickFolder={handlePickFolder}
+          />
+        ) : !viewRoot ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+            <Loader2 className="w-6 h-6 text-blue-600 dark:text-blue-400 animate-spin" aria-hidden="true" />
+            <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
+              正在读取磁盘目录结构，实时分区图即将呈现…
+            </p>
+          </div>
         ) : viewMode === 'treemap' ? (
           <>
             <TreemapCanvasView
@@ -601,15 +668,20 @@ export default function App() {
       </main>
 
       {/* Minimal Native Desktop Bottom Status Bar */}
-      <footer className="h-7 px-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 text-[11px] text-slate-500 dark:text-slate-400 shrink-0 select-none">
+      <footer className="h-7 px-3.5 border-t border-slate-200/90 dark:border-[#242936] bg-white dark:bg-[#171A22] flex items-center justify-between gap-4 text-[11px] text-slate-500 dark:text-slate-400 shrink-0 select-none">
         <div className="font-mono truncate">
-          {viewRoot ? viewRoot.path : 'TinyDisk · 未选择目录'}
-          {filterQuery.trim() ? ` · 过滤: ${filterQuery.trim()}` : ''}
+          {isOverview
+            ? `全部磁盘 · 共 ${overviewDisks.length} 个分区`
+            : viewRoot
+              ? `${viewRoot.path}${filterQuery.trim() ? ` · 过滤: ${filterQuery.trim()}` : ''}`
+              : `正在加载 ${targetValue}…`}
         </div>
-        {viewRoot && (
+        {!isOverview && viewRoot ? (
           <div className="font-mono tabular-nums shrink-0">
             {viewRoot.fileCount.toLocaleString()} 个文件 · {formatBytes(viewRoot.size)}
           </div>
+        ) : (
+          <div className="shrink-0">单击选中磁盘 · 双击进入磁盘</div>
         )}
       </footer>
     </div>

@@ -12,6 +12,7 @@ import {
   formatBytes,
   parseFilterQuery,
 } from './filterParser';
+import { computeCategoryBreakdown } from './categoryPalette';
 import { MACOS_PRESET, WINDOWS_PRESET } from '../data/presetDrives';
 
 test('formatBytes formats byte magnitudes accurately', () => {
@@ -132,4 +133,33 @@ test('aggregated small-file clusters (agg-*) preserve file counts and stay exclu
   const afterRemove = removeNodeByPath(dirWithCluster, '/Users/demo/Downloads/bundle.zip');
   assert.equal(afterRemove.size, 200_000);
   assert.equal(afterRemove.fileCount, 501);
+});
+
+test('computeSquarifiedTreemap supports deep 10-level nesting without NaN or negative bounds', () => {
+  const rects = computeSquarifiedTreemap(MACOS_PRESET.root, 1440, 820, {
+    maxDepth: 10,
+  });
+
+  let deepest = 0;
+  function verifyRects(list: typeof rects) {
+    for (const r of list) {
+      assert.ok(Number.isFinite(r.x) && Number.isFinite(r.y));
+      assert.ok(r.w > 0 && r.h > 0);
+      if (r.depth > deepest) deepest = r.depth;
+      verifyRects(r.childrenRects);
+    }
+  }
+
+  verifyRects(rects);
+  assert.ok(deepest >= 8, `expected deep nesting >= 8 levels, got ${deepest}`);
+});
+
+test('computeCategoryBreakdown aggregates folder categories to 100% sorted descending', () => {
+  const breakdown = computeCategoryBreakdown(WINDOWS_PRESET.root);
+  assert.ok(breakdown.length >= 3);
+  const totalBytes = breakdown.reduce((acc, item) => acc + item.bytes, 0);
+  const totalPct = breakdown.reduce((acc, item) => acc + item.percent, 0);
+  assert.equal(totalBytes, WINDOWS_PRESET.root.size);
+  assert.ok(Math.abs(totalPct - 100) < 0.01);
+  assert.ok(breakdown[0].bytes >= breakdown[1].bytes);
 });

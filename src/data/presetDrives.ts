@@ -55,19 +55,41 @@ export const MACOS_PRESET: DrivePreset = {
         d('Library', pHome, (pLib) => [
           d('Containers', pLib, (pCont) => [
             d('com.docker.docker', pCont, (pDocker) => [
-              f('Docker.raw', 44.6 * GB, 2, pDocker),
-              f('vms-console.log', 1.8 * GB, 1, pDocker),
+              d('Data', pDocker, (pData) => [
+                d('vms', pData, (pVms) => [
+                  d('0', pVms, (pZero) => [
+                    d('data', pZero, (pVmData) => [
+                      f('Docker.raw', 44.6 * GB, 2, pVmData),
+                    ]),
+                    f('vms-console.log', 1.8 * GB, 1, pZero),
+                  ]),
+                ]),
+              ]),
             ]),
             d('com.tencent.xinWeChat', pCont, (pWx) => [
-              f('MessageTemp_2025_VideoCache.mp4', 8.4 * GB, 45, pWx),
-              f('ChatImageArchive.db', 6.2 * GB, 3, pWx),
+              d('Data', pWx, (pWxData) => [
+                d('Library', pWxData, (pWxLib) => [
+                  d('Application Support', pWxLib, (pWxApp) => [
+                    f('MessageTemp_2025_VideoCache.mp4', 8.4 * GB, 45, pWxApp),
+                    f('ChatImageArchive.db', 6.2 * GB, 3, pWxApp),
+                  ]),
+                ]),
+              ]),
             ]),
           ]),
           d('Developer', pLib, (pDev) => [
             d('Xcode', pDev, (pXcode) => [
               d('DerivedData', pXcode, (pDD) => [
-                f('TinyDiskMac-BuildArtifacts.pack', 14.2 * GB, 5, pDD),
-                f('iOS_Simulator_IndexStore.db', 9.6 * GB, 18, pDD),
+                d('TinyDiskMac-Build', pDD, (pBuildRoot) => [
+                  d('Build', pBuildRoot, (pBuild) => [
+                    d('Intermediates.noindex', pBuild, (pInter) => [
+                      f('TinyDiskMac-BuildArtifacts.pack', 14.2 * GB, 5, pInter),
+                    ]),
+                  ]),
+                  d('Index.noindex', pBuildRoot, (pIdx) => [
+                    f('iOS_Simulator_IndexStore.db', 9.6 * GB, 18, pIdx),
+                  ]),
+                ]),
               ]),
               d('iOS DeviceSupport', pXcode, (pDS) => [
                 f('iOS_18.2_Symbols_Arm64e.dmg', 11.4 * GB, 110, pDS),
@@ -134,21 +156,29 @@ export const MACOS_PRESET: DrivePreset = {
 
 export const WINDOWS_PRESET: DrivePreset = {
   id: 'windows',
-  label: 'Local Disk (C:\\)',
+  label: 'Windows (C:)',
   osName: 'Windows 11 Pro · NTFS',
   totalCapacityBytes: Math.round(1024 * GB),
   freeBytes: Math.round(284.0 * GB),
-  root: d('C:', '', (root) => [
+  root: d('Windows (C:)', '', (root) => [
     d('Program Files (x86)', root, (pPf86) => [
       d('Steam', pPf86, (pSteam) => [
         d('steamapps', pSteam, (pApps) => [
-          d('Cyberpunk 2077', pApps, (pCp) => [
-            f('archive_pc_ep1_content.rar', 52.4 * GB, 34, pCp),
-            f('basegame_4_nightcity_tex.rar', 34.8 * GB, 90, pCp),
-          ]),
-          d('Baldur Gate 3', pApps, (pBg) => [
-            f('Gustav_Textures_Ultra.pak.zip', 64.2 * GB, 120, pBg),
-            f('Localization_Voice_Full.mp3', 21.6 * GB, 120, pBg),
+          d('common', pApps, (pCommon) => [
+            d('Cyberpunk 2077', pCommon, (pCp) => [
+              d('archive', pCp, (pArc) => [
+                d('pc', pArc, (pPc) => [
+                  f('archive_pc_ep1_content.rar', 52.4 * GB, 34, pPc),
+                  f('basegame_4_nightcity_tex.rar', 34.8 * GB, 90, pPc),
+                ]),
+              ]),
+            ]),
+            d('Baldur Gate 3', pCommon, (pBg) => [
+              d('Data', pBg, (pBgData) => [
+                f('Gustav_Textures_Ultra.pak.zip', 64.2 * GB, 120, pBgData),
+                f('Localization_Voice_Full.mp3', 21.6 * GB, 120, pBgData),
+              ]),
+            ]),
           ]),
         ]),
       ]),

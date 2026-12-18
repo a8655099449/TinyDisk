@@ -186,20 +186,20 @@ export function computeSquarifiedTreemap(
 
       let childrenRects: TreemapRect[] = [];
       const hasChildren = node.isDir && node.children && node.children.length > 0;
-      const headerH = depth === 1 ? 21 : 18;
-      const pad = 3;
+      const headerH = depth === 1 ? 22 : depth === 2 ? 20 : 18;
+      const pad = depth <= 2 ? 3 : 2;
 
       if (
         hasChildren &&
         depth < options.maxDepth &&
-        rect.w >= 54 &&
-        rect.h >= headerH + 22
+        rect.w >= 46 &&
+        rect.h >= headerH + pad * 2 + 18
       ) {
         const innerBox: LayoutBox = {
           x: rect.x + pad,
-          y: rect.y + headerH,
+          y: rect.y + headerH + pad,
           w: rect.w - pad * 2,
-          h: rect.h - headerH - pad,
+          h: rect.h - headerH - pad * 2,
         };
         childrenRects = buildLevel(node.children!, innerBox, depth + 1);
       }

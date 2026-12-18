@@ -50,7 +50,7 @@ export async function scanNativeDirectory(
   try {
     return await invoke<DiskNode>('scan_directory', {
       targetPath,
-      maxTreeDepth: 7,
+      maxTreeDepth: 32,
       skipDevCaches,
     });
   } finally {

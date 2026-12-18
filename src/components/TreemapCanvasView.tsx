@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ColorMode, DiskNode, FileCategory, TreemapRect } from '../types/disk';
+import { ChevronRight, Folder } from 'lucide-react';
+import { ColorMode, DiskNode, TreemapRect } from '../types/disk';
+import { CATEGORY_META } from '../utils/categoryPalette';
 import { formatBytes } from '../utils/filterParser';
 import { computeSquarifiedTreemap } from '../utils/treemapEngine';
 
@@ -13,54 +15,46 @@ interface TreemapCanvasViewProps {
   onResetFilter?: () => void;
 }
 
-const CATEGORY_STYLES: Record<FileCategory, { bg: string; border: string }> = {
-  media: {
-    bg: 'bg-indigo-600/85 hover:bg-indigo-500/90 dark:bg-indigo-900/85 dark:hover:bg-indigo-800/90',
-    border: 'border-indigo-400/50 dark:border-indigo-500/45',
-  },
-  archive: {
-    bg: 'bg-amber-600/85 hover:bg-amber-500/90 dark:bg-amber-800/85 dark:hover:bg-amber-700/90',
-    border: 'border-amber-300/60 dark:border-amber-500/50',
-  },
-  code: {
-    bg: 'bg-teal-700/85 hover:bg-teal-600/90 dark:bg-teal-900/85 dark:hover:bg-teal-800/90',
-    border: 'border-teal-400/50 dark:border-teal-500/45',
-  },
-  system: {
-    bg: 'bg-rose-700/85 hover:bg-rose-600/90 dark:bg-rose-900/85 dark:hover:bg-rose-800/90',
-    border: 'border-rose-400/50 dark:border-rose-500/45',
-  },
-  document: {
-    bg: 'bg-emerald-700/85 hover:bg-emerald-600/90 dark:bg-emerald-900/85 dark:hover:bg-emerald-800/90',
-    border: 'border-emerald-400/50 dark:border-emerald-500/45',
-  },
-  other: {
-    bg: 'bg-slate-600/85 hover:bg-slate-500/90 dark:bg-slate-800/85 dark:hover:bg-slate-700/90',
-    border: 'border-slate-400/40 dark:border-slate-600/50',
-  },
-};
-
-function getDirectoryContainerStyle(depth: number, isSelected: boolean): string {
-  const depthColors = [
-    'bg-amber-100/90 dark:bg-amber-950/55 border-amber-400/80 dark:border-amber-600/60',
-    'bg-amber-200/80 dark:bg-amber-900/45 border-amber-500/75 dark:border-amber-500/50',
-    'bg-orange-100/80 dark:bg-stone-900/80 border-amber-600/65 dark:border-amber-500/40',
-    'bg-stone-200/85 dark:bg-slate-900/90 border-stone-400 dark:border-slate-600',
+function getDirectoryContainerStyle(depth: number): {
+  frame: string;
+  header: string;
+} {
+  const depthStyles = [
+    {
+      frame:
+        'bg-white dark:bg-[#181C25] border-[#CBD5E1] dark:border-[#2C3446] rounded-[6px] shadow-[0_1px_2px_rgba(15,23,42,0.04)]',
+      header:
+        'bg-[#F3F6FA] dark:bg-[#202634] text-slate-700 dark:text-slate-200 border-b border-[#E2E8F0] dark:border-[#2B3244]',
+    },
+    {
+      frame:
+        'bg-[#F9FBFD] dark:bg-[#161A22] border-[#D5DEE9] dark:border-[#272E3E] rounded-[4px]',
+      header:
+        'bg-[#EDF2F7] dark:bg-[#1D222E] text-slate-700 dark:text-slate-300 border-b border-[#E1E7F0] dark:border-[#262D3D]',
+    },
+    {
+      frame:
+        'bg-white/95 dark:bg-[#191E28] border-[#DCE4EE] dark:border-[#293042] rounded-[4px]',
+      header:
+        'bg-[#F4F7FA] dark:bg-[#212736] text-slate-600 dark:text-slate-300 border-b border-[#E5EAF2] dark:border-[#293042]',
+    },
   ];
-  const base = depthColors[(depth - 1) % depthColors.length];
-  return `${base} ${isSelected ? 'ring-2 ring-amber-400 z-20' : ''}`;
+  return depthStyles[(depth - 1) % depthStyles.length];
 }
 
 function getLeafStyle(node: DiskNode, colorMode: ColorMode, isSelected: boolean): string {
+  const ring = isSelected
+    ? 'ring-2 ring-indigo-600 dark:ring-indigo-400 shadow-xs z-20'
+    : '';
   if (colorMode === 'classic') {
     const base = node.isDir
-      ? 'bg-amber-600/85 hover:bg-amber-500/90 dark:bg-amber-800/75 dark:hover:bg-amber-700/85 border-amber-300/60 dark:border-amber-500/50 text-white'
-      : 'bg-sky-700/85 hover:bg-sky-600/90 dark:bg-sky-900/85 dark:hover:bg-sky-800/90 border-sky-300/50 dark:border-sky-500/45 text-white';
-    return `${base} ${isSelected ? 'ring-2 ring-amber-300 z-20' : ''}`;
+      ? 'bg-[#E6EAF4] hover:bg-[#DAE0EE] border-[#C5CEE2] text-[#283552] dark:bg-[#252B3D] dark:hover:bg-[#2D344A] dark:border-[#37415C] dark:text-[#DCE4F5]'
+      : 'bg-[#DFECFF] hover:bg-[#CFE2FF] border-[#B8D2FA] text-[#193B7A] dark:bg-[#1C3152] dark:hover:bg-[#223B63] dark:border-[#2E4D7D] dark:text-[#DBEAFE]';
+    return `${base} ${ring}`;
   }
 
-  const cat = CATEGORY_STYLES[node.category] ?? CATEGORY_STYLES.other;
-  return `${cat.bg} ${cat.border} text-white ${isSelected ? 'ring-2 ring-amber-300 z-20' : ''}`;
+  const meta = CATEGORY_META[node.category] ?? CATEGORY_META.other;
+  return `${meta.tileClass} ${ring}`;
 }
 
 export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
@@ -72,11 +66,11 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
   onDrillDown,
   onResetFilter,
 }) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 });
 
   useEffect(() => {
-    const el = containerRef.current;
+    const el = stageRef.current;
     if (!el) return;
 
     const update = () => {
@@ -103,26 +97,34 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
     return items.map((r) => {
       const isSelected = selectedNodeId === r.node.id;
       const hasExpandedChildren = r.childrenRects.length > 0;
-      const padInset = 1;
+      const padInset = r.depth === 1 ? 2 : 1;
       const left = Math.round(r.x) + padInset;
       const top = Math.round(r.y) + padInset;
       const width = Math.max(2, Math.round(r.w) - padInset * 2);
       const height = Math.max(2, Math.round(r.h) - padInset * 2);
 
       if (hasExpandedChildren) {
-        const headerH = r.depth === 1 ? 21 : 18;
+        const headerH = r.depth === 1 ? 22 : r.depth === 2 ? 20 : 18;
+        const containerStyle = getDirectoryContainerStyle(r.depth);
+        const radiusClass = r.depth === 1 ? 'rounded-[6px]' : 'rounded-[4px]';
+
         return (
           <React.Fragment key={r.node.id}>
             <div
               style={{ left, top, width, height }}
-              className={`absolute border overflow-hidden ${getDirectoryContainerStyle(
-                r.depth,
-                isSelected
-              )}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectNode(r.node);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onDrillDown(r.node);
+              }}
+              className={`absolute border overflow-hidden ${containerStyle.frame}`}
             >
               <div
                 style={{ height: headerH }}
-                className="w-full flex items-stretch bg-amber-500/25 dark:bg-amber-500/20 text-slate-900 dark:text-amber-100"
+                className={`group w-full flex items-stretch ${containerStyle.header}`}
               >
                 <button
                   type="button"
@@ -134,41 +136,58 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                     e.stopPropagation();
                     onDrillDown(r.node);
                   }}
-                  title={`${r.node.path} (${formatBytes(r.node.size)}) — 双击进入`}
-                  aria-label={`目录 ${r.node.name}，大小 ${formatBytes(r.node.size)}`}
-                  className="flex-1 min-w-0 px-1.5 flex items-center justify-between gap-1 text-left hover:bg-amber-500/35 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400"
+                  title={`${r.node.path} (${formatBytes(r.node.size)}) — 双击下钻`}
+                  aria-label={`${r.node.name}，大小 ${formatBytes(r.node.size)}`}
+                  className="flex-1 min-w-0 px-2 flex items-center justify-between gap-1.5 text-left hover:bg-slate-200/60 dark:hover:bg-white/[0.06] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
                 >
-                  <span className="text-[11px] font-semibold truncate">{r.node.name}</span>
-                  {width > 115 && (
-                    <span className="text-[10px] font-mono tabular-nums opacity-90 shrink-0">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    {width > 72 && (
+                      <Folder
+                        className="w-3 h-3 shrink-0 text-slate-400 dark:text-slate-400"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="text-[11px] font-semibold tracking-[-0.01em] truncate">
+                      {r.node.name}
+                    </span>
+                  </span>
+                  {width > 130 && (
+                    <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
                       {formatBytes(r.node.size)}
                     </span>
                   )}
                 </button>
-                {width > 175 && (
+                {width > 165 && (
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       onDrillDown(r.node);
                     }}
-                    aria-label={`进入目录 ${r.node.name}`}
-                    title={`进入 ${r.node.name}`}
-                    className="px-1.5 text-[10px] font-semibold border-l border-amber-500/30 hover:bg-amber-500/45 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400"
+                    aria-label={`进入 ${r.node.name}`}
+                    title={`下钻至 ${r.node.name}`}
+                    className="px-1.5 flex items-center justify-center text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-white/[0.08] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
                   >
-                    进入
+                    <ChevronRight className="w-3 h-3" aria-hidden="true" />
                   </button>
                 )}
               </div>
             </div>
             {renderRectTree(r.childrenRects)}
+            {isSelected && (
+              <div
+                style={{ left, top, width, height }}
+                aria-hidden="true"
+                className={`absolute pointer-events-none ${radiusClass} ring-2 ring-indigo-600 dark:ring-indigo-400 z-30`}
+              />
+            )}
           </React.Fragment>
         );
       }
 
       const showTitle = width >= 46 && height >= 20;
-      const showSize = width >= 64 && height >= 38;
-      const showPercent = width >= 110 && height >= 56;
+      const showSize = width >= 66 && height >= 38;
+      const showPercent = width >= 120 && height >= 58;
 
       return (
         <button
@@ -185,11 +204,9 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
             }
           }}
           title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%)`}
-          aria-label={`${r.node.isDir ? '目录' : '文件'} ${r.node.name}，大小 ${formatBytes(
-            r.node.size
-          )}`}
+          aria-label={`${r.node.name}，大小 ${formatBytes(r.node.size)}`}
           style={{ left, top, width, height }}
-          className={`absolute border p-1.5 flex flex-col justify-between text-left overflow-hidden cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${getLeafStyle(
+          className={`absolute border rounded-[4px] px-2 py-1.5 flex flex-col justify-between text-left overflow-hidden transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${getLeafStyle(
             r.node,
             colorMode,
             isSelected
@@ -197,18 +214,23 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
         >
           {showTitle && (
             <div className="w-full min-w-0">
-              <div className="text-[11px] font-semibold leading-tight truncate">
-                {r.node.isDir ? `[目录] ${r.node.name}` : r.node.name}
+              <div className="flex items-center gap-1 min-w-0">
+                {r.node.isDir && (
+                  <Folder className="w-3 h-3 shrink-0 opacity-70" aria-hidden="true" />
+                )}
+                <span className="text-[11px] font-semibold leading-snug truncate">
+                  {r.node.name}
+                </span>
               </div>
               {showSize && (
-                <div className="text-[10px] font-mono tabular-nums opacity-90 truncate mt-0.5">
+                <div className="text-[10px] font-mono tabular-nums opacity-75 truncate mt-0.5">
                   {formatBytes(r.node.size)}
                 </div>
               )}
             </div>
           )}
           {showPercent && (
-            <div className="text-[10px] font-mono tabular-nums opacity-80">
+            <div className="self-end text-[10px] font-mono tabular-nums opacity-65">
               {r.percentOfView.toFixed(1)}%
             </div>
           )}
@@ -219,28 +241,29 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
 
   return (
     <div
-      ref={containerRef}
       data-testid="treemap-viewport"
-      className="relative flex-1 w-full min-h-[380px] bg-slate-100 dark:bg-slate-950 overflow-hidden select-none"
+      className="flex-1 w-full min-h-[380px] p-2 bg-[#E9EDF3] dark:bg-[#111319] overflow-hidden select-none flex"
     >
-      {viewRoot.size === 0 || rects.length === 0 ? (
-        <div className="absolute inset-0 flex flex-col items-center justify-center p-8 text-center">
-          <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-            没有匹配当前过滤条件的文件
-          </p>
-          {onResetFilter && (
-            <button
-              type="button"
-              onClick={onResetFilter}
-              className="mt-3 px-3 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 cursor-pointer"
-            >
-              清除过滤条件
-            </button>
-          )}
-        </div>
-      ) : (
-        renderRectTree(rects)
-      )}
+      <div ref={stageRef} className="relative flex-1 w-full h-full overflow-hidden">
+        {viewRoot.size === 0 || rects.length === 0 ? (
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-8 text-center rounded-lg bg-white/80 dark:bg-[#181C25] border border-slate-200/80 dark:border-[#262C3A]">
+            <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+              没有匹配当前过滤条件的文件
+            </p>
+            {onResetFilter && (
+              <button
+                type="button"
+                onClick={onResetFilter}
+                className="mt-3 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity cursor-pointer"
+              >
+                清除过滤条件
+              </button>
+            )}
+          </div>
+        ) : (
+          renderRectTree(rects)
+        )}
+      </div>
     </div>
   );
 };

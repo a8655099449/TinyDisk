@@ -13,9 +13,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
 /// Maximum individual leaf files retained in RAM per directory (smallest evicted via Min-Heap).
-const MAX_FILES_PER_DIR: usize = 80;
+const MAX_FILES_PER_DIR: usize = 64;
 /// Maximum child items (subdirs + files) exported per directory in final tree.
-const MAX_FINAL_CHILDREN: usize = 80;
+const MAX_FINAL_CHILDREN: usize = 64;
+/// Default full-tree export depth (32 levels covers deeply nested app/project hierarchies).
+const DEFAULT_MAX_TREE_DEPTH: usize = 32;
 /// Depth and child count limits for 300ms live streaming snapshots (< 2ms JSON serialization).
 const SNAPSHOT_MAX_DEPTH: usize = 4;
 const SNAPSHOT_MAX_CHILDREN: usize = 40;
@@ -214,22 +216,141 @@ fn physical_file_size(meta: &std::fs::Metadata) -> Option<u64> {
     Some(meta.len())
 }
 
+#[cfg(target_os = "windows")]
+fn windows_volume_display_name(letter: char) -> String {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> i32;
+
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+
+    let mount = format!("{}:\\", letter);
+    let wide_root: Vec<u16> = std::ffi::OsStr::new(&mount)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut name_buf = [0u16; 261];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+
+    if ok != 0 {
+        let len = name_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(name_buf.len());
+        let label = String::from_utf16_lossy(&name_buf[..len]);
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            return format!("{} ({}:)", trimmed, letter);
+        }
+    }
+
+    let drive_type = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+    let fallback_kind = match drive_type {
+        2 => "可移动磁盘",
+        4 => "网络驱动器",
+        5 => "光驱",
+        _ => "本地磁盘",
+    };
+    format!("{} ({}:)", fallback_kind, letter)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_logical_drives_mask() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+    unsafe { GetLogicalDrives() }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn macos_root_volume_label() -> String {
+    let volumes_dir = Path::new("/Volumes");
+    if let Ok(entries) = std::fs::read_dir(volumes_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_symlink() {
+                if let Ok(target) = std::fs::read_link(&p) {
+                    if target == Path::new("/") {
+                        if let Some(label) = p.file_name().and_then(|n| n.to_str()) {
+                            let trimmed = label.trim();
+                            if !trimmed.is_empty() {
+                                return trimmed.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "Macintosh HD".to_string()
+}
+
 fn dir_display_name(path: &Path) -> String {
-    path.file_name()
+    if let Some(name) = path
+        .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    {
+        return name.to_string();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            let ch = (trimmed.as_bytes()[0] as char).to_ascii_uppercase();
+            if ch.is_ascii_alphabetic() {
+                return windows_volume_display_name(ch);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if path == Path::new("/") {
+            return format!("{} (/)", macos_root_volume_label());
+        }
+    }
+
+    path.to_string_lossy().into_owned()
 }
 
 /// Non-destructively serializes the live Directory Arena into a bounded `DiskNode` tree.
 /// Safe to invoke repeatedly every 300ms for `scan-snapshot` as well as once at scan completion.
+#[allow(clippy::too_many_arguments)]
 fn build_tree_from_arena(
     arena: &[DirArenaNode],
     dir_id: usize,
     max_depth: usize,
     current_depth: usize,
     max_children: usize,
+    deep_min_bytes: u64,
     now_secs: u64,
     seq: &mut u64,
 ) -> DiskNode {
@@ -251,17 +372,25 @@ fn build_tree_from_arena(
         };
     }
 
+    let min_child_size = if current_depth >= 6 {
+        deep_min_bytes
+    } else {
+        1
+    };
+
     let mut items: Vec<DiskNode> =
         Vec::with_capacity(node.child_dirs.len().saturating_add(node.top_files.len()));
 
     for &sub_id in &node.child_dirs {
-        if arena[sub_id].total_size > 0 {
+        let sub_size = arena[sub_id].total_size;
+        if sub_size >= min_child_size && sub_size > 0 {
             items.push(build_tree_from_arena(
                 arena,
                 sub_id,
                 max_depth,
                 current_depth + 1,
                 max_children,
+                deep_min_bytes,
                 now_secs,
                 seq,
             ));
@@ -269,6 +398,9 @@ fn build_tree_from_arena(
     }
 
     for f in node.top_files.iter() {
+        if f.size < min_child_size {
+            continue;
+        }
         let file_path = node.path.join(&f.file_name);
         let ext = Path::new(&f.file_name)
             .extension()
@@ -323,31 +455,37 @@ fn list_volumes() -> Result<Vec<VolumeInfo>, String> {
 
     #[cfg(target_os = "windows")]
     {
-        for letter in b'A'..=b'Z' {
-            let mount = format!("{}:\\", letter as char);
+        let mask = windows_logical_drives_mask();
+        for idx in 0..26u32 {
+            if (mask & (1 << idx)) == 0 {
+                continue;
+            }
+            let ch = (b'A' + idx as u8) as char;
+            let mount = format!("{}:\\", ch);
             let path = Path::new(&mount);
-            if path.exists() {
-                let total = fs2::total_space(path).unwrap_or(0);
-                let free = fs2::available_space(path).unwrap_or(0);
-                if total > 0 {
-                    volumes.push(VolumeInfo {
-                        name: format!("本地磁盘 ({}:)", letter as char),
-                        mount_point: mount,
-                        total_bytes: total,
-                        free_bytes: free,
-                    });
-                }
+            let total = fs2::total_space(path).unwrap_or(0);
+            let free = fs2::available_space(path).unwrap_or(0);
+            if total > 0 {
+                volumes.push(VolumeInfo {
+                    name: windows_volume_display_name(ch),
+                    mount_point: mount,
+                    total_bytes: total,
+                    free_bytes: free,
+                });
             }
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
+        let volumes_dir = Path::new("/Volumes");
+        let root_volume_name = macos_root_volume_label();
+
         let root = Path::new("/");
         if let Ok(total) = fs2::total_space(root) {
             let free = fs2::available_space(root).unwrap_or(0);
             volumes.push(VolumeInfo {
-                name: "Macintosh HD (/)".to_string(),
+                name: format!("{} (/)", root_volume_name),
                 mount_point: "/".to_string(),
                 total_bytes: total,
                 free_bytes: free,
@@ -361,7 +499,7 @@ fn list_volumes() -> Result<Vec<VolumeInfo>, String> {
                 let free = fs2::available_space(&home_path).unwrap_or(0);
                 volumes.push(VolumeInfo {
                     name: format!(
-                        "用户主目录 ({})",
+                        "个人主目录 ({})",
                         home_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -374,19 +512,28 @@ fn list_volumes() -> Result<Vec<VolumeInfo>, String> {
             }
         }
 
-        let volumes_dir = Path::new("/Volumes");
         if let Ok(entries) = std::fs::read_dir(volumes_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_dir() && !p.is_symlink() {
+                    let label = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Volume")
+                        .to_string();
+                    if matches!(
+                        label.as_str(),
+                        "Preboot"
+                            | "Recovery"
+                            | "VM"
+                            | "Update"
+                            | "com.apple.TimeMachine.localsnapshots"
+                    ) {
+                        continue;
+                    }
                     let total = fs2::total_space(&p).unwrap_or(0);
                     let free = fs2::available_space(&p).unwrap_or(0);
                     if total > 0 {
-                        let label = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Volume")
-                            .to_string();
                         volumes.push(VolumeInfo {
                             name: label,
                             mount_point: p.to_string_lossy().into_owned(),
@@ -451,7 +598,7 @@ async fn scan_directory(
             return Err(format!("所选路径不是有效目录: {}", target_path));
         }
 
-        let export_depth = max_tree_depth.unwrap_or(7);
+        let export_depth = max_tree_depth.unwrap_or(DEFAULT_MAX_TREE_DEPTH);
         let skip_caches = skip_dev_caches.unwrap_or(true);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -689,6 +836,7 @@ async fn scan_directory(
                         SNAPSHOT_MAX_DEPTH,
                         0,
                         SNAPSHOT_MAX_CHILDREN,
+                        1,
                         now_secs,
                         &mut snap_seq,
                     );
@@ -707,6 +855,8 @@ async fn scan_directory(
             },
         );
 
+        let root_total = arena[0].total_size;
+        let deep_min_bytes = (root_total / 50_000).max(1);
         let mut final_seq: u64 = 1;
         Ok(build_tree_from_arena(
             &arena,
@@ -714,6 +864,7 @@ async fn scan_directory(
             export_depth,
             0,
             MAX_FINAL_CHILDREN,
+            deep_min_bytes,
             now_secs,
             &mut final_seq,
         ))
