@@ -4,12 +4,12 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, Square } from 'lucide-react';
 import { AnalyzerToolbar, TargetOption } from './components/AnalyzerToolbar';
 import { DiskOverviewView, OverviewDiskItem } from './components/DiskOverviewView';
 import { TreemapCanvasView } from './components/TreemapCanvasView';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { LargestFilesView } from './components/LargestFilesView';
+import { ScanProgressBar } from './components/ScanProgressBar';
 import { DRIVE_PRESETS } from './data/presetDrives';
 import {
   ColorMode,
@@ -21,7 +21,14 @@ import {
 import { filterDiskTree, formatBytes } from './utils/filterParser';
 import { findNodeByPath, removeNodeByPath } from './utils/treemapEngine';
 import {
+  buildProgressivePreviewSnapshot,
+  MAX_VIEWPORT_DEPTH,
+  mergeSubtreeByPath,
+  needsDeeperSubtree,
+} from './utils/scanProgress';
+import {
   cancelNativeScan,
+  getNativeSubtree,
   isTauriDesktop,
   listSystemVolumes,
   moveItemToNativeTrash,
@@ -53,15 +60,18 @@ export default function App() {
   const [viewPath, setViewPath] = useState<string>('');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState<string>('');
-  const [maxDepth, setMaxDepth] = useState<number>(5);
+  const [maxDepth, setMaxDepth] = useState<number>(MAX_VIEWPORT_DEPTH);
   const [colorMode, setColorMode] = useState<ColorMode>('category');
   const [viewMode, setViewMode] = useState<ViewMode>('treemap');
   const [showInspector, setShowInspector] = useState<boolean>(true);
   const [isDark, setIsDark] = useState<boolean>(false);
+  const [scannedPresetIds, setScannedPresetIds] = useState<Record<string, boolean>>({});
+  const [previewScanTree, setPreviewScanTree] = useState<DiskNode | null>(null);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const userDrilledDuringScanRef = useRef<boolean>(false);
   const activeScanTokenRef = useRef<number>(0);
+  const previewTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -167,11 +177,90 @@ export default function App() {
     return [...presetDisks, ...browserFolders];
   }, [isNative, volumes, customTargets, scannedTreeMap]);
 
+  const stopPreviewTimer = useCallback(() => {
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => stopPreviewTimer();
+  }, [stopPreviewTimer]);
+
+  const runBrowserPresetScan = useCallback(
+    (presetKey: 'preset:macos' | 'preset:windows') => {
+      stopPreviewTimer();
+      const token = ++activeScanTokenRef.current;
+      userDrilledDuringScanRef.current = false;
+
+      const fullRoot = presetKey === 'preset:macos' ? macosRoot : windowsRoot;
+      const estimatedTotal = fullRoot.size;
+
+      setErrorBanner(null);
+      setIsScanning(true);
+      setTargetValue(presetKey);
+      setViewPath(fullRoot.path);
+      setSelectedNodeId(null);
+      setPreviewScanTree(null);
+      setScanProgress({
+        filesScanned: 0,
+        bytesScanned: 0,
+        currentPath: fullRoot.path,
+        skippedDirs: skipDevCaches ? 3 : 0,
+        estimatedTotalBytes: estimatedTotal,
+        progressPercent: 4,
+      });
+
+      const steps = [0.12, 0.24, 0.37, 0.5, 0.64, 0.78, 0.9, 1];
+      let stepIdx = 0;
+
+      const tick = () => {
+        if (activeScanTokenRef.current !== token) return;
+        const fraction = steps[stepIdx];
+        const snap = buildProgressivePreviewSnapshot(fullRoot, fraction);
+        const isLast = stepIdx === steps.length - 1;
+
+        setPreviewScanTree(isLast ? null : snap.tree);
+        setScanProgress({
+          filesScanned: snap.filesScanned,
+          bytesScanned: snap.bytesScanned,
+          currentPath: snap.lastPath,
+          skippedDirs: skipDevCaches ? Math.round(14 * fraction) : 0,
+          estimatedTotalBytes: estimatedTotal,
+          progressPercent: isLast ? 100 : Math.round(fraction * 96),
+        });
+
+        if (isLast) {
+          setScannedPresetIds((prev) => ({ ...prev, [presetKey]: true }));
+          previewTimerRef.current = window.setTimeout(() => {
+            if (activeScanTokenRef.current !== token) return;
+            setIsScanning(false);
+            setScanProgress(null);
+            setPreviewScanTree(null);
+          }, 180);
+          return;
+        }
+
+        stepIdx += 1;
+        previewTimerRef.current = window.setTimeout(tick, 110);
+      };
+
+      previewTimerRef.current = window.setTimeout(tick, 80);
+    },
+    [macosRoot, skipDevCaches, stopPreviewTimer, windowsRoot]
+  );
+
   const runNativeScan = useCallback(
     async (pathToScan: string, skipCachesOverride?: boolean) => {
       const effectiveSkip = skipCachesOverride ?? skipDevCaches;
       const token = ++activeScanTokenRef.current;
       userDrilledDuringScanRef.current = false;
+
+      const matchingVolume = volumes.find((v) => v.mountPoint === pathToScan);
+      const volumeUsedBytes = matchingVolume
+        ? Math.max(0, matchingVolume.totalBytes - matchingVolume.freeBytes)
+        : 0;
 
       setErrorBanner(null);
       setIsScanning(true);
@@ -183,6 +272,7 @@ export default function App() {
         bytesScanned: 0,
         currentPath: pathToScan,
         skippedDirs: 0,
+        estimatedTotalBytes: volumeUsedBytes,
       });
 
       try {
@@ -190,7 +280,10 @@ export default function App() {
           pathToScan,
           (p) => {
             if (activeScanTokenRef.current === token) {
-              setScanProgress(p);
+              setScanProgress({
+                ...p,
+                estimatedTotalBytes: p.estimatedTotalBytes || volumeUsedBytes,
+              });
             }
           },
           (partialTree) => {
@@ -221,8 +314,19 @@ export default function App() {
         }
       }
     },
-    [skipDevCaches]
+    [skipDevCaches, volumes]
   );
+
+  const handleCancelScan = useCallback(() => {
+    activeScanTokenRef.current += 1;
+    stopPreviewTimer();
+    setIsScanning(false);
+    setScanProgress(null);
+    setPreviewScanTree(null);
+    if (isNative) {
+      void cancelNativeScan();
+    }
+  }, [isNative, stopPreviewTimer]);
 
   const handleToggleSkipDevCaches = useCallback(() => {
     const next = !skipDevCaches;
@@ -239,10 +343,14 @@ export default function App() {
 
   const activeDriveRoot: DiskNode | null = useMemo(() => {
     if (!targetValue || targetValue === 'overview') return null;
-    if (targetValue === 'preset:macos') return macosRoot;
-    if (targetValue === 'preset:windows') return windowsRoot;
+    if (targetValue === 'preset:macos') {
+      return isScanning && previewScanTree ? previewScanTree : macosRoot;
+    }
+    if (targetValue === 'preset:windows') {
+      return isScanning && previewScanTree ? previewScanTree : windowsRoot;
+    }
     return scannedTreeMap[targetValue] ?? null;
-  }, [targetValue, macosRoot, windowsRoot, scannedTreeMap]);
+  }, [targetValue, isScanning, previewScanTree, macosRoot, windowsRoot, scannedTreeMap]);
 
   const filteredDriveRoot: DiskNode | null = useMemo(() => {
     if (!activeDriveRoot) return null;
@@ -337,6 +445,11 @@ export default function App() {
         return;
       }
 
+      if ((val === 'preset:macos' || val === 'preset:windows') && !scannedPresetIds[val]) {
+        runBrowserPresetScan(val);
+        return;
+      }
+
       setTargetValue(val);
       const nextTree =
         val === 'preset:macos'
@@ -349,7 +462,17 @@ export default function App() {
         setSelectedNodeId(null);
       }
     },
-    [handleNavigateOverview, isNative, isScanning, macosRoot, runNativeScan, scannedTreeMap, windowsRoot]
+    [
+      handleNavigateOverview,
+      isNative,
+      isScanning,
+      macosRoot,
+      runBrowserPresetScan,
+      runNativeScan,
+      scannedPresetIds,
+      scannedTreeMap,
+      windowsRoot,
+    ]
   );
 
   const handlePickFolder = async () => {
@@ -424,30 +547,56 @@ export default function App() {
     }
   };
 
-  const handleDrillDown = (node: DiskNode) => {
-    if (!node.isDir) return;
-    if (isScanning) {
-      userDrilledDuringScanRef.current = node.path !== activeDriveRoot?.path;
+  const handleDrillDown = useCallback(
+    (node: DiskNode) => {
+      if (!node.isDir) return;
+      if (isScanning) {
+        userDrilledDuringScanRef.current = node.path !== activeDriveRoot?.path;
+        setViewPath(node.path);
+        setSelectedNodeId(node.id);
+        if (viewMode !== 'treemap') setViewMode('treemap');
+        return;
+      }
+
       setViewPath(node.path);
       setSelectedNodeId(node.id);
       if (viewMode !== 'treemap') setViewMode('treemap');
-      return;
-    }
-    // If drilling into a deep directory beyond initial 32-level export in Tauri, scan it on demand
-    if (isNative && (!node.children || node.children.length === 0) && node.size > 0) {
-      setCustomTargets((prev) =>
-        prev.some((p) => p.value === node.path)
-          ? prev
-          : [...prev, { value: node.path, label: node.path }]
-      );
-      void runNativeScan(node.path);
-      if (viewMode !== 'treemap') setViewMode('treemap');
-      return;
-    }
-    setViewPath(node.path);
-    setSelectedNodeId(node.id);
-    if (viewMode !== 'treemap') setViewMode('treemap');
-  };
+
+      // In Tauri desktop, whenever drilling into a folder whose subtree needs more layers
+      // to render a fresh 5-level relative perspective, fetch the next 6 levels from the cached Rust Arena (<1ms)
+      // and splice them directly into the drive tree so all breadcrumbs remain intact.
+      if (
+        isNative &&
+        activeDriveRoot &&
+        targetValue &&
+        targetValue !== 'overview' &&
+        !targetValue.startsWith('preset:') &&
+        needsDeeperSubtree(node, maxDepth)
+      ) {
+        const currentTarget = targetValue;
+        const rootPath = activeDriveRoot.path;
+        const desiredDepth = Math.max(maxDepth + 1, 6);
+
+        void getNativeSubtree(rootPath, node.path, desiredDepth)
+          .then((freshSubtree) => {
+            if (freshSubtree) {
+              setScannedTreeMap((prev) => {
+                const existing = prev[currentTarget];
+                if (!existing) return prev;
+                return {
+                  ...prev,
+                  [currentTarget]: mergeSubtreeByPath(existing, node.path, freshSubtree),
+                };
+              });
+            }
+          })
+          .catch((err) => {
+            setErrorBanner(err instanceof Error ? err.message : String(err));
+          });
+      }
+    },
+    [activeDriveRoot, isNative, isScanning, maxDepth, targetValue, viewMode]
+  );
 
   const handleNavigateUp = () => {
     if (!targetValue || targetValue === 'overview') return;
@@ -538,63 +687,31 @@ export default function App() {
         onNavigateOverview={handleNavigateOverview}
         onPickFolder={handlePickFolder}
         onRescan={() => {
-          if (isNative && targetValue && targetValue !== 'overview') {
+          if (!targetValue || targetValue === 'overview') return;
+          if (isNative) {
             void runNativeScan(targetValue);
+          } else if (targetValue === 'preset:macos' || targetValue === 'preset:windows') {
+            runBrowserPresetScan(targetValue);
           }
         }}
         onToggleSkipDevCaches={handleToggleSkipDevCaches}
         onNavigateBreadcrumb={handleDrillDown}
         onNavigateUp={handleNavigateUp}
         onChangeFilter={setFilterQuery}
-        onChangeDepth={setMaxDepth}
+        onChangeDepth={(d) => setMaxDepth(Math.min(MAX_VIEWPORT_DEPTH, Math.max(1, d)))}
         onChangeColorMode={setColorMode}
         onChangeViewMode={setViewMode}
         onToggleInspector={() => setShowInspector((s) => !s)}
         onToggleTheme={() => setIsDark((d) => !d)}
       />
 
-      {/* Compact Non-Blocking ~32px Streaming Scan Status Strip (No Fullscreen Backdrop!) */}
-      {isScanning && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="h-8 px-3 bg-blue-50/95 dark:bg-blue-500/12 border-b border-blue-200/80 dark:border-blue-500/25 flex items-center justify-between gap-3 text-xs shrink-0"
-        >
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <Loader2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 animate-spin shrink-0" aria-hidden="true" />
-            <span className="font-semibold text-blue-800 dark:text-blue-200 whitespace-nowrap shrink-0">
-              正在扫描…
-            </span>
-            {scanProgress && (
-              <>
-                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0">
-                  已索引 {scanProgress.filesScanned.toLocaleString()} 个文件 ·{' '}
-                  {formatBytes(scanProgress.bytesScanned)}
-                  {(scanProgress.skippedDirs ?? 0) > 0
-                    ? ` · 已跳过 ${(scanProgress.skippedDirs ?? 0).toLocaleString()} 个缓存目录`
-                    : ''}
-                </span>
-                <span className="text-slate-400 dark:text-slate-600 shrink-0" aria-hidden="true">
-                  ·
-                </span>
-                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {scanProgress.currentPath}
-                </span>
-              </>
-            )}
-          </div>
-
-          {isNative && (
-            <button
-              type="button"
-              onClick={() => void cancelNativeScan()}
-              className="inline-flex items-center gap-1 h-6 px-2.5 text-xs font-semibold rounded bg-rose-600 hover:bg-rose-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
-              <span>停止扫描</span>
-            </button>
-          )}
-        </div>
+      {/* Non-Blocking Streaming Scan Progress Strip with Live Progress Bar */}
+      {isScanning && viewRoot && (
+        <ScanProgressBar
+          progress={scanProgress}
+          variant="banner"
+          onCancel={handleCancelScan}
+        />
       )}
 
       {errorBanner && (
@@ -627,12 +744,11 @@ export default function App() {
             onPickFolder={handlePickFolder}
           />
         ) : !viewRoot ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-            <Loader2 className="w-6 h-6 text-blue-600 dark:text-blue-400 animate-spin" aria-hidden="true" />
-            <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
-              正在读取磁盘目录结构，实时分区图即将呈现…
-            </p>
-          </div>
+          <ScanProgressBar
+            progress={scanProgress}
+            variant="card"
+            onCancel={handleCancelScan}
+          />
         ) : viewMode === 'treemap' ? (
           <>
             <TreemapCanvasView
@@ -674,11 +790,22 @@ export default function App() {
             ? `全部磁盘 · 共 ${overviewDisks.length} 个分区`
             : viewRoot
               ? `${viewRoot.path}${filterQuery.trim() ? ` · 过滤: ${filterQuery.trim()}` : ''}`
-              : `正在加载 ${targetValue}…`}
+              : `正在检索 ${targetValue}…`}
         </div>
         {!isOverview && viewRoot ? (
-          <div className="font-mono tabular-nums shrink-0">
-            {viewRoot.fileCount.toLocaleString()} 个文件 · {formatBytes(viewRoot.size)}
+          <div className="font-mono tabular-nums shrink-0 flex items-center gap-2.5">
+            {viewMode === 'treemap' && (
+              <span
+                data-testid="depth-window-indicator"
+                className="text-slate-600 dark:text-slate-300"
+              >
+                第 {breadcrumbs.length} 层 · 透视 {breadcrumbs.length}~
+                {breadcrumbs.length + maxDepth - 1} 层
+              </span>
+            )}
+            <span>
+              {viewRoot.fileCount.toLocaleString()} 个文件 · {formatBytes(viewRoot.size)}
+            </span>
           </div>
         ) : (
           <div className="shrink-0">单击选中磁盘 · 双击进入磁盘</div>

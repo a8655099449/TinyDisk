@@ -182,13 +182,13 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
             <span>选择目录</span>
           </button>
 
-          {isNativeTauri && !isOverview && (
+          {!isOverview && (
             <button
               type="button"
               onClick={onRescan}
               disabled={isScanning}
-              aria-label="重新扫描当前目录"
-              title="重新扫描"
+              aria-label="重新检索当前目录"
+              title="重新检索"
               className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-slate-200 dark:border-[#2E3546] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#252B3A] disabled:opacity-40 shrink-0 cursor-pointer"
             >
               <RefreshCw
@@ -381,7 +381,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
             {viewMode === 'treemap' && (
               <>
                 <div
-                  title="同屏透视展开层数（支持 1~12 层同屏嵌套；后台全深度 32 层扫描，双击任意文件夹可无限下钻）"
+                  title="缩容透视最多同屏显示 5 层；进入任意文件夹后将从该目录继续向下透视 5 层"
                   className="inline-flex items-center h-7 rounded-md border border-slate-200 dark:border-[#2E3546] bg-white dark:bg-[#1E232F]"
                 >
                   <button
@@ -398,8 +398,8 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => onChangeDepth(Math.min(12, maxDepth + 1))}
-                    disabled={maxDepth >= 12}
+                    onClick={() => onChangeDepth(Math.min(5, maxDepth + 1))}
+                    disabled={maxDepth >= 5}
                     aria-label="增加同屏透视层级"
                     className="px-1.5 h-full text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white disabled:opacity-35 cursor-pointer"
                   >

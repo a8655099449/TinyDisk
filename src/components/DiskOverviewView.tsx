@@ -381,7 +381,7 @@ export const DiskOverviewView: React.FC<DiskOverviewViewProps> = ({
             <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300">
               <Zap className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" aria-hidden="true" />
               <span>
-                {skipDevCaches ? '极速扫描已开启' : '全量深度扫描模式'} · 32 层深度索引
+                {skipDevCaches ? '极速扫描已开启' : '全量深度扫描模式'} · 逐级 5 层透视
               </span>
             </div>
             <p className="leading-relaxed">

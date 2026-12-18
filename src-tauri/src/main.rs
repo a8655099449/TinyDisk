@@ -13,13 +13,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
 /// Maximum individual leaf files retained in RAM per directory (smallest evicted via Min-Heap).
-const MAX_FILES_PER_DIR: usize = 64;
+const MAX_FILES_PER_DIR: usize = 48;
 /// Maximum child items (subdirs + files) exported per directory in final tree.
 const MAX_FINAL_CHILDREN: usize = 64;
-/// Default full-tree export depth (32 levels covers deeply nested app/project hierarchies).
-const DEFAULT_MAX_TREE_DEPTH: usize = 32;
-/// Depth and child count limits for 300ms live streaming snapshots (< 2ms JSON serialization).
-const SNAPSHOT_MAX_DEPTH: usize = 4;
+/// Default initial export depth (6 levels = full 5-level perspective + 1 lookahead layer; deeper folders expand on-demand in <1ms from cached Arena).
+const DEFAULT_MAX_TREE_DEPTH: usize = 6;
+/// Depth and child count limits for 300ms live streaming snapshots (full 5 perspective layers).
+const SNAPSHOT_MAX_DEPTH: usize = 5;
 const SNAPSHOT_MAX_CHILDREN: usize = 40;
 
 pub struct ScanCancelState(Mutex<Arc<AtomicBool>>);
@@ -27,6 +27,21 @@ pub struct ScanCancelState(Mutex<Arc<AtomicBool>>);
 impl Default for ScanCancelState {
     fn default() -> Self {
         Self(Mutex::new(Arc::new(AtomicBool::new(false))))
+    }
+}
+
+struct CachedScanArena {
+    root_path: String,
+    now_secs: u64,
+    arena: Vec<DirArenaNode>,
+    dir_id_by_path: HashMap<PathBuf, usize>,
+}
+
+pub struct ArenaCacheState(Mutex<Option<Arc<CachedScanArena>>>);
+
+impl Default for ArenaCacheState {
+    fn default() -> Self {
+        Self(Mutex::new(None))
     }
 }
 
@@ -46,6 +61,7 @@ pub struct ScanProgressPayload {
     pub bytes_scanned: u64,
     pub current_path: String,
     pub skipped_dirs: u64,
+    pub estimated_total_bytes: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -62,6 +78,8 @@ pub struct DiskNode {
     pub file_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<DiskNode>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_more_children: bool,
 }
 
 struct MinSizeFileEntry {
@@ -341,8 +359,30 @@ fn dir_display_name(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn is_volume_mount_root(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        trimmed.len() == 2 && trimmed.as_bytes()[1] == b':'
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if path == Path::new("/") {
+            return true;
+        }
+        if let Some(parent) = path.parent() {
+            if parent == Path::new("/Volumes") {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Non-destructively serializes the live Directory Arena into a bounded `DiskNode` tree.
-/// Safe to invoke repeatedly every 300ms for `scan-snapshot` as well as once at scan completion.
+/// Safe to invoke repeatedly every 300ms for `scan-snapshot`, at scan completion, or on-demand for deep drill-down.
 #[allow(clippy::too_many_arguments)]
 fn build_tree_from_arena(
     arena: &[DirArenaNode],
@@ -350,13 +390,14 @@ fn build_tree_from_arena(
     max_depth: usize,
     current_depth: usize,
     max_children: usize,
-    deep_min_bytes: u64,
     now_secs: u64,
     seq: &mut u64,
 ) -> DiskNode {
     let node = &arena[dir_id];
 
     if current_depth >= max_depth {
+        let has_more = node.child_dirs.iter().any(|&cid| arena[cid].total_size > 0)
+            || !node.top_files.is_empty();
         *seq += 1;
         return DiskNode {
             id: format!("d-{}", *seq),
@@ -369,28 +410,22 @@ fn build_tree_from_arena(
             category: "other".to_string(),
             file_count: node.total_files,
             children: None,
+            has_more_children: has_more,
         };
     }
-
-    let min_child_size = if current_depth >= 6 {
-        deep_min_bytes
-    } else {
-        1
-    };
 
     let mut items: Vec<DiskNode> =
         Vec::with_capacity(node.child_dirs.len().saturating_add(node.top_files.len()));
 
     for &sub_id in &node.child_dirs {
         let sub_size = arena[sub_id].total_size;
-        if sub_size >= min_child_size && sub_size > 0 {
+        if sub_size > 0 {
             items.push(build_tree_from_arena(
                 arena,
                 sub_id,
                 max_depth,
                 current_depth + 1,
                 max_children,
-                deep_min_bytes,
                 now_secs,
                 seq,
             ));
@@ -398,9 +433,6 @@ fn build_tree_from_arena(
     }
 
     for f in node.top_files.iter() {
-        if f.size < min_child_size {
-            continue;
-        }
         let file_path = node.path.join(&f.file_name);
         let ext = Path::new(&f.file_name)
             .extension()
@@ -421,6 +453,7 @@ fn build_tree_from_arena(
             extension: ext,
             file_count: 1,
             children: None,
+            has_more_children: false,
         });
     }
 
@@ -446,6 +479,7 @@ fn build_tree_from_arena(
         category: dominant_cat,
         file_count: node.total_files,
         children: Some(items),
+        has_more_children: false,
     }
 }
 
@@ -572,9 +606,48 @@ fn cancel_scan(cancel_state: tauri::State<'_, ScanCancelState>) {
 }
 
 #[tauri::command]
+fn get_subtree_at_path(
+    arena_cache: tauri::State<'_, ArenaCacheState>,
+    root_path: String,
+    target_path: String,
+    max_tree_depth: Option<usize>,
+) -> Result<Option<DiskNode>, String> {
+    let cached_opt = arena_cache
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+
+    let Some(cached) = cached_opt else {
+        return Ok(None);
+    };
+    if cached.root_path != root_path {
+        return Ok(None);
+    }
+
+    let target_buf = PathBuf::from(&target_path);
+    let Some(&dir_id) = cached.dir_id_by_path.get(&target_buf) else {
+        return Ok(None);
+    };
+
+    let depth_limit = max_tree_depth.unwrap_or(DEFAULT_MAX_TREE_DEPTH).clamp(1, 16);
+    let mut seq: u64 = 10_000_000 + (dir_id as u64).saturating_mul(1000);
+    Ok(Some(build_tree_from_arena(
+        &cached.arena,
+        dir_id,
+        depth_limit,
+        0,
+        MAX_FINAL_CHILDREN,
+        cached.now_secs,
+        &mut seq,
+    )))
+}
+
+#[tauri::command]
 async fn scan_directory(
     window: tauri::Window,
     cancel_state: tauri::State<'_, ScanCancelState>,
+    arena_cache: tauri::State<'_, ArenaCacheState>,
     target_path: String,
     max_tree_depth: Option<usize>,
     skip_dev_caches: Option<bool>,
@@ -589,7 +662,8 @@ async fn scan_directory(
         fresh
     };
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let target_path_for_cache = target_path.clone();
+    let (result_tree, cached_arena) = tauri::async_runtime::spawn_blocking(move || {
         let root_path = PathBuf::from(&target_path);
         if !root_path.exists() {
             return Err(format!("路径不存在或无访问权限: {}", target_path));
@@ -598,12 +672,31 @@ async fn scan_directory(
             return Err(format!("所选路径不是有效目录: {}", target_path));
         }
 
+        let estimated_total_bytes = if is_volume_mount_root(&root_path) {
+            let total = fs2::total_space(&root_path).unwrap_or(0);
+            let free = fs2::available_space(&root_path).unwrap_or(0);
+            total.saturating_sub(free)
+        } else {
+            0
+        };
+
         let export_depth = max_tree_depth.unwrap_or(DEFAULT_MAX_TREE_DEPTH);
         let skip_caches = skip_dev_caches.unwrap_or(true);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+
+        let _ = window.emit(
+            "scan-progress",
+            ScanProgressPayload {
+                files_scanned: 0,
+                bytes_scanned: 0,
+                current_path: root_path.to_string_lossy().into_owned(),
+                skipped_dirs: 0,
+                estimated_total_bytes,
+            },
+        );
 
         let logical_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -787,8 +880,8 @@ async fn scan_directory(
                     cursor = dnode.parent_id;
                 }
 
-                // Retain strictly Top-80 largest files per directory within exportable depth
-                if entry.depth <= export_depth {
+                // Retain Top-48 largest files per directory at ALL depths so drilling into deep folders always shows complete files
+                {
                     let heap = &mut arena[parent_id].top_files;
                     if heap.len() < MAX_FILES_PER_DIR {
                         heap.push(MinSizeFileEntry {
@@ -808,8 +901,8 @@ async fn scan_directory(
                     }
                 }
 
-                // Throttled 200ms progress telemetry
-                if (scanned_files & 0x3F) == 0 && last_progress.elapsed().as_millis() >= 200 {
+                // Throttled 120ms progress telemetry for smooth real-time progress bar
+                if (scanned_files & 0x0F) == 0 && last_progress.elapsed().as_millis() >= 120 {
                     last_progress = Instant::now();
                     let _ = window.emit(
                         "scan-progress",
@@ -818,12 +911,13 @@ async fn scan_directory(
                             bytes_scanned: scanned_bytes,
                             current_path: entry.parent_path.to_string_lossy().into_owned(),
                             skipped_dirs: skipped_dirs_counter.load(Ordering::Relaxed),
+                            estimated_total_bytes,
                         },
                     );
                 }
 
-                // First-frame trigger at 200 files, then smooth 300ms streaming treemap snapshots
-                let trigger_first = !first_snapshot_sent && scanned_files >= 200;
+                // First-frame trigger at 160 files, then smooth 300ms streaming treemap snapshots (full 5 perspective levels)
+                let trigger_first = !first_snapshot_sent && scanned_files >= 160;
                 let trigger_periodic =
                     (scanned_files & 0x7F) == 0 && last_snapshot.elapsed().as_millis() >= 300;
                 if trigger_first || trigger_periodic {
@@ -836,7 +930,6 @@ async fn scan_directory(
                         SNAPSHOT_MAX_DEPTH,
                         0,
                         SNAPSHOT_MAX_CHILDREN,
-                        1,
                         now_secs,
                         &mut snap_seq,
                     );
@@ -852,25 +945,44 @@ async fn scan_directory(
                 bytes_scanned: scanned_bytes,
                 current_path: root_path.to_string_lossy().into_owned(),
                 skipped_dirs: skipped_dirs_counter.load(Ordering::Relaxed),
+                estimated_total_bytes,
             },
         );
 
-        let root_total = arena[0].total_size;
-        let deep_min_bytes = (root_total / 50_000).max(1);
         let mut final_seq: u64 = 1;
-        Ok(build_tree_from_arena(
+        let final_tree = build_tree_from_arena(
             &arena,
             0,
             export_depth,
             0,
             MAX_FINAL_CHILDREN,
-            deep_min_bytes,
             now_secs,
             &mut final_seq,
+        );
+
+        let path_index: HashMap<PathBuf, usize> = dir_id_by_path
+            .into_iter()
+            .map(|(arc_p, id)| (arc_p.to_path_buf(), id))
+            .collect();
+
+        Ok((
+            final_tree,
+            CachedScanArena {
+                root_path: target_path_for_cache,
+                now_secs,
+                arena,
+                dir_id_by_path: path_index,
+            },
         ))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    if let Ok(mut guard) = arena_cache.0.lock() {
+        *guard = Some(Arc::new(cached_arena));
+    }
+
+    Ok(result_tree)
 }
 
 #[tauri::command]
@@ -917,12 +1029,14 @@ fn move_to_trash(target_path: String) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .manage(ScanCancelState::default())
+        .manage(ArenaCacheState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             list_volumes,
             pick_directory,
             cancel_scan,
             scan_directory,
+            get_subtree_at_path,
             reveal_in_folder,
             move_to_trash
         ])

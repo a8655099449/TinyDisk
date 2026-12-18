@@ -157,7 +157,7 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                     </span>
                   )}
                 </button>
-                {width > 165 && (
+                {width > 110 && (
                   <button
                     type="button"
                     onClick={(e) => {
@@ -165,7 +165,7 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                       onDrillDown(r.node);
                     }}
                     aria-label={`进入 ${r.node.name}`}
-                    title={`下钻至 ${r.node.name}`}
+                    title={`进入 ${r.node.name}，继续向下透视 ${maxDepth} 层`}
                     className="px-1.5 flex items-center justify-center text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-white/[0.08] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
                   >
                     <ChevronRight className="w-3 h-3" aria-hidden="true" />
@@ -188,6 +188,78 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
       const showTitle = width >= 46 && height >= 20;
       const showSize = width >= 66 && height >= 38;
       const showPercent = width >= 120 && height >= 58;
+      const canDrillCollapsedDir =
+        r.node.isDir &&
+        (Boolean(r.node.hasMoreChildren) ||
+          (r.node.children?.length ?? 0) > 0 ||
+          r.node.size > 0);
+      const showDirDrillButton = canDrillCollapsedDir && width >= 74 && height >= 26;
+
+      if (canDrillCollapsedDir) {
+        return (
+          <div
+            key={r.node.id}
+            style={{ left, top, width, height }}
+            className={`group absolute border rounded-[4px] overflow-hidden transition-colors ${getLeafStyle(
+              r.node,
+              colorMode,
+              isSelected
+            )}`}
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectNode(r.node);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onDrillDown(r.node);
+              }}
+              title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%) — 双击进入，继续透视下 ${maxDepth} 层`}
+              aria-label={`${r.node.name}，文件夹，大小 ${formatBytes(r.node.size)}，双击进入继续透视`}
+              className="w-full h-full px-2 py-1.5 flex flex-col justify-between text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              {showTitle && (
+                <div className={`w-full min-w-0 ${showDirDrillButton ? 'pr-5' : ''}`}>
+                  <div className="flex items-center gap-1 min-w-0">
+                    <Folder className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                    <span className="text-[11px] font-semibold leading-snug truncate">
+                      {r.node.name}
+                    </span>
+                  </div>
+                  {showSize && (
+                    <div className="text-[10px] font-mono tabular-nums opacity-75 truncate mt-0.5">
+                      {formatBytes(r.node.size)}
+                    </div>
+                  )}
+                </div>
+              )}
+              {showPercent && (
+                <div className="w-full flex items-center justify-between gap-1 text-[10px] font-mono tabular-nums opacity-70">
+                  <span className="truncate">继续透视 +{maxDepth} 层</span>
+                  <span className="shrink-0">{r.percentOfView.toFixed(1)}%</span>
+                </div>
+              )}
+            </button>
+
+            {showDirDrillButton && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDrillDown(r.node);
+                }}
+                aria-label={`进入 ${r.node.name}`}
+                title={`进入 ${r.node.name}，继续向下透视 ${maxDepth} 层`}
+                className="absolute top-1 right-1 w-5 h-5 rounded flex items-center justify-center bg-black/[0.06] hover:bg-black/[0.14] dark:bg-white/[0.1] dark:hover:bg-white/[0.2] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
+              >
+                <ChevronRight className="w-3 h-3" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        );
+      }
 
       return (
         <button
@@ -196,12 +268,6 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
           onClick={(e) => {
             e.stopPropagation();
             onSelectNode(r.node);
-          }}
-          onDoubleClick={(e) => {
-            e.stopPropagation();
-            if (r.node.isDir) {
-              onDrillDown(r.node);
-            }
           }}
           title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%)`}
           aria-label={`${r.node.name}，大小 ${formatBytes(r.node.size)}`}
@@ -215,9 +281,6 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
           {showTitle && (
             <div className="w-full min-w-0">
               <div className="flex items-center gap-1 min-w-0">
-                {r.node.isDir && (
-                  <Folder className="w-3 h-3 shrink-0 opacity-70" aria-hidden="true" />
-                )}
                 <span className="text-[11px] font-semibold leading-snug truncate">
                   {r.node.name}
                 </span>

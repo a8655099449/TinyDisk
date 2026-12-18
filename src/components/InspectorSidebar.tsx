@@ -61,7 +61,9 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   const canDrillDown =
     activeNode.isDir &&
     activeNode.path !== viewRoot.path &&
-    (activeNode.children?.length ?? 0) > 0;
+    ((activeNode.children?.length ?? 0) > 0 ||
+      Boolean(activeNode.hasMoreChildren) ||
+      activeNode.size > 0);
   const canDelete = activeNode.path !== viewRoot.path && !isAggregatedCluster;
 
   const categoryTarget = activeNode.isDir ? activeNode : viewRoot;
@@ -148,6 +150,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                   <button
                     type="button"
                     onClick={() => onDrillDown(activeNode)}
+                    title="进入此文件夹并继续向下透视 5 层"
                     className="flex-1 inline-flex items-center justify-center gap-1.5 h-7 px-3 text-xs font-semibold rounded-md bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-white dark:text-slate-900 transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <ArrowDownRight className="w-3.5 h-3.5" aria-hidden="true" />

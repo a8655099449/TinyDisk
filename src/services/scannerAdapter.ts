@@ -50,13 +50,26 @@ export async function scanNativeDirectory(
   try {
     return await invoke<DiskNode>('scan_directory', {
       targetPath,
-      maxTreeDepth: 32,
+      maxTreeDepth: 6,
       skipDevCaches,
     });
   } finally {
     unlistenProgress?.();
     unlistenSnapshot?.();
   }
+}
+
+export async function getNativeSubtree(
+  rootPath: string,
+  targetPath: string,
+  maxTreeDepth = 6
+): Promise<DiskNode | null> {
+  if (!isTauriDesktop()) return null;
+  return invoke<DiskNode | null>('get_subtree_at_path', {
+    rootPath,
+    targetPath,
+    maxTreeDepth,
+  });
 }
 
 export async function cancelNativeScan(): Promise<void> {

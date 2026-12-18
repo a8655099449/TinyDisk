@@ -13,7 +13,14 @@ import {
   parseFilterQuery,
 } from './filterParser';
 import { computeCategoryBreakdown } from './categoryPalette';
+import {
+  buildProgressivePreviewSnapshot,
+  computeScanProgressPercent,
+  mergeSubtreeByPath,
+  needsDeeperSubtree,
+} from './scanProgress';
 import { MACOS_PRESET, WINDOWS_PRESET } from '../data/presetDrives';
+import { DiskNode } from '../types/disk';
 
 test('formatBytes formats byte magnitudes accurately', () => {
   assert.equal(formatBytes(0), '0 B');
@@ -162,4 +169,118 @@ test('computeCategoryBreakdown aggregates folder categories to 100% sorted desce
   assert.equal(totalBytes, WINDOWS_PRESET.root.size);
   assert.ok(Math.abs(totalPct - 100) < 0.01);
   assert.ok(breakdown[0].bytes >= breakdown[1].bytes);
+});
+
+test('computeScanProgressPercent handles determinate clamping, completion, and indeterminate states', () => {
+  assert.equal(computeScanProgressPercent(500, 0), null);
+  assert.equal(computeScanProgressPercent(500, undefined), null);
+  assert.equal(computeScanProgressPercent(0, 1000), 1);
+  assert.equal(computeScanProgressPercent(500, 1000), 50);
+  assert.equal(computeScanProgressPercent(1200, 1000), 99);
+  assert.equal(computeScanProgressPercent(800, 1000, true), 100);
+});
+
+test('rolling 5-level perspective: root renders max 5 layers, drilling into layer-5 folder reveals 5 more layers', () => {
+  function maxRenderedDepth(list: ReturnType<typeof computeSquarifiedTreemap>): number {
+    let deepest = 0;
+    for (const r of list) {
+      if (r.depth > deepest) deepest = r.depth;
+      const sub = maxRenderedDepth(r.childrenRects);
+      if (sub > deepest) deepest = sub;
+    }
+    return deepest;
+  }
+
+  // At Macintosh HD root with maxDepth = 5, perspective is strictly capped at 5 levels
+  const rootRects = computeSquarifiedTreemap(MACOS_PRESET.root, 1200, 760, { maxDepth: 5 });
+  assert.equal(maxRenderedDepth(rootRects), 5);
+
+  // Drill into layer-5 directory com.docker.docker -> should expand 5 MORE levels (Data > vms > 0 > data > Docker.raw)
+  const dockerDir = findNodeByPath(
+    MACOS_PRESET.root,
+    'Macintosh HD/Users/alex/Library/Containers/com.docker.docker'
+  );
+  assert.ok(dockerDir !== null && dockerDir.isDir);
+  const drilledRects = computeSquarifiedTreemap(dockerDir!, 1200, 760, { maxDepth: 5 });
+  assert.equal(maxRenderedDepth(drilledRects), 5);
+
+  // Also verify WINDOWS_PRESET layer-5 folder Cyberpunk 2077 drills into 5 more layers
+  const cpDir = findNodeByPath(
+    WINDOWS_PRESET.root,
+    'Windows (C:)/Program Files (x86)/Steam/steamapps/common/Cyberpunk 2077'
+  );
+  assert.ok(cpDir !== null && cpDir.isDir);
+  const cpDrilled = computeSquarifiedTreemap(cpDir!, 1200, 760, { maxDepth: 5 });
+  assert.equal(maxRenderedDepth(cpDrilled), 5);
+});
+
+test('needsDeeperSubtree and mergeSubtreeByPath seamlessly splice deeper subtrees while preserving root', () => {
+  const truncatedLeaf: DiskNode = {
+    id: 'd-5',
+    name: 'deep-folder',
+    path: '/root/a/deep-folder',
+    size: 500_000,
+    isDir: true,
+    modifiedDaysAgo: 0,
+    extension: '',
+    category: 'other',
+    fileCount: 2,
+    hasMoreChildren: true,
+  };
+  const root: DiskNode = {
+    id: 'd-0',
+    name: 'root',
+    path: '/root',
+    size: 500_000,
+    isDir: true,
+    modifiedDaysAgo: 0,
+    extension: '',
+    category: 'other',
+    fileCount: 2,
+    children: [
+      {
+        id: 'd-1',
+        name: 'a',
+        path: '/root/a',
+        size: 500_000,
+        isDir: true,
+        modifiedDaysAgo: 0,
+        extension: '',
+        category: 'other',
+        fileCount: 2,
+        children: [truncatedLeaf],
+      },
+    ],
+  };
+
+  assert.equal(needsDeeperSubtree(truncatedLeaf, 5), true);
+
+  const expandedSubtree: DiskNode = {
+    ...truncatedLeaf,
+    hasMoreChildren: false,
+    children: [
+      {
+        id: 'f-99',
+        name: 'payload.bin',
+        path: '/root/a/deep-folder/payload.bin',
+        size: 500_000,
+        isDir: false,
+        modifiedDaysAgo: 1,
+        extension: 'bin',
+        category: 'other',
+        fileCount: 1,
+      },
+    ],
+  };
+
+  const merged = mergeSubtreeByPath(root, '/root/a/deep-folder', expandedSubtree);
+  const resolved = findNodeByPath(merged, '/root/a/deep-folder');
+  assert.ok(resolved !== null);
+  assert.equal(needsDeeperSubtree(resolved!, 5), false);
+  assert.equal(resolved!.children?.length, 1);
+  assert.equal(resolved!.children?.[0].name, 'payload.bin');
+
+  const snap = buildProgressivePreviewSnapshot(MACOS_PRESET.root, 0.5);
+  assert.ok(snap.bytesScanned > 0 && snap.bytesScanned <= MACOS_PRESET.root.size);
+  assert.ok(snap.filesScanned > 0);
 });

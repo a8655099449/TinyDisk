@@ -168,8 +168,12 @@ export const WINDOWS_PRESET: DrivePreset = {
             d('Cyberpunk 2077', pCommon, (pCp) => [
               d('archive', pCp, (pArc) => [
                 d('pc', pArc, (pPc) => [
-                  f('archive_pc_ep1_content.rar', 52.4 * GB, 34, pPc),
-                  f('basegame_4_nightcity_tex.rar', 34.8 * GB, 90, pPc),
+                  d('content', pPc, (pContent) => [
+                    d('ep1_nightcity', pContent, (pEp1) => [
+                      f('archive_pc_ep1_content.rar', 52.4 * GB, 34, pEp1),
+                    ]),
+                    f('basegame_4_nightcity_tex.rar', 34.8 * GB, 90, pContent),
+                  ]),
                 ]),
               ]),
             ]),

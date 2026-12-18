@@ -22,6 +22,8 @@ export interface ScanProgressPayload {
   bytesScanned: number;
   currentPath: string;
   skippedDirs?: number;
+  estimatedTotalBytes?: number;
+  progressPercent?: number;
 }
 
 export interface DiskNode {
@@ -35,6 +37,7 @@ export interface DiskNode {
   category: FileCategory;
   fileCount: number;
   children?: DiskNode[];
+  hasMoreChildren?: boolean;
 }
 
 export interface TreemapRect {
