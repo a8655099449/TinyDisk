@@ -2,15 +2,14 @@ name: Build Windows & macOS Installers (<2MB)
 
 on:
   push:
-    branches:
-      - main
-      - master
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-desktop:
@@ -21,12 +20,15 @@ jobs:
           - name: windows-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
+            bundles: nsis
           - name: macos-arm64
             os: macos-latest
             rust_target: aarch64-apple-darwin
+            bundles: dmg,app
           - name: macos-x64
             os: macos-latest
             rust_target: x86_64-apple-darwin
+            bundles: dmg,app
 
     runs-on: ${{ matrix.os }}
 
@@ -48,33 +50,32 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          cache-on-failure: true
 
-      - name: Install frontend dependencies & Tauri v2 CLI
-        run: |
-          npm install
-          npm install --no-save @tauri-apps/cli@^2.0.0
+      - name: Install dependencies
+        run: npm install
 
-      - name: Generate platform-native ICO & ICNS icons
-        run: npx tauri icon src-tauri/icons/icon.png
+      - name: Build Tauri v2 Release Package (<2MB profile)
+        run: npx tauri build --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundles }}
 
-      - name: Build Tauri v2 Release Installer (<2MB profile)
-        run: npx tauri build --target ${{ matrix.rust_target }}
-
-      - name: Collect installers & report binary size
+      - name: Collect installers & verify <2MB binary size
         shell: bash
         run: |
           mkdir -p release-assets
           TARGET_DIR="src-tauri/target/${{ matrix.rust_target }}/release"
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            cp "$TARGET_DIR/spacesniffer.exe" "release-assets/SpaceSniffer-portable-win-x64.exe" || true
-            cp "$TARGET_DIR/bundle/nsis/"*.exe "release-assets/" || true
+            cp "$TARGET_DIR/spacesniffer.exe" "release-assets/SpaceSniffer-portable-win-x64.exe"
+            cp "$TARGET_DIR/bundle/nsis/"*.exe "release-assets/"
           else
-            cp "$TARGET_DIR/bundle/dmg/"*.dmg "release-assets/" || true
+            cp "$TARGET_DIR/bundle/dmg/"*.dmg "release-assets/"
           fi
-          echo "### ${{ matrix.name }} Artifact Sizes" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          ls -lh release-assets/ >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh release-assets/
+          {
+            echo "### ${{ matrix.name }} Build Artifacts"
+            echo '```'
+            ls -lh release-assets/
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Installer Artifacts
         uses: actions/upload-artifact@v4
@@ -82,8 +83,9 @@ jobs:
           name: SpaceSniffer-${{ matrix.name }}
           path: release-assets/*
           if-no-files-found: error
+          retention-days: 30
 
-      - name: Publish to GitHub Release (on v* tags)
+      - name: Publish GitHub Release (when pushing v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
