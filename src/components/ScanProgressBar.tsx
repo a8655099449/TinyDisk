@@ -19,6 +19,7 @@ export const ScanProgressBar: React.FC<ScanProgressBarProps> = ({
   const bytesScanned = progress?.bytesScanned ?? 0;
   const estimatedTotal = progress?.estimatedTotalBytes ?? 0;
   const skippedDirs = progress?.skippedDirs ?? 0;
+  const permissionDeniedDirs = progress?.permissionDeniedDirs ?? 0;
   const currentPath = progress?.currentPath ?? '';
 
   const percent =
@@ -148,6 +149,7 @@ export const ScanProgressBar: React.FC<ScanProgressBarProps> = ({
             {filesScanned.toLocaleString()} 文件 · {formatBytes(bytesScanned)}
             {estimatedTotal > 0 ? ` / ${formatBytes(estimatedTotal)}` : ''}
             {skippedDirs > 0 ? ` · 跳过 ${skippedDirs.toLocaleString()} 缓存` : ''}
+            {permissionDeniedDirs > 0 ? ` · ${permissionDeniedDirs.toLocaleString()} 无权限` : ''}
           </span>
 
           {currentPath && (

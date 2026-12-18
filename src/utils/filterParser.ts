@@ -1,4 +1,4 @@
-import { DiskNode, FileCategory } from '../types/disk';
+import { DiskNode, FileCategory, SerializedFilterRule } from '../types/disk';
 
 const UNIT_MULTIPLIERS: Record<string, number> = {
   b: 1,
@@ -33,6 +33,7 @@ export interface ParsedFilterRule {
   op?: '>' | '>=' | '<' | '<=';
   threshold?: number;
   pattern?: RegExp;
+  globRaw?: string;
   text?: string;
 }
 
@@ -126,6 +127,7 @@ export function parseFilterQuery(rawQuery: string): ParsedFilterRule[] {
         negate,
         kind: 'glob',
         pattern: new RegExp(`^${escaped}$`, 'i'),
+        globRaw: token,
       });
       continue;
     }
@@ -238,3 +240,61 @@ export function filterDiskTree(node: DiskNode, rawQuery: string): DiskNode | nul
   }
   return result;
 }
+
+/**
+ * Serializes parsed filter rules into plain JSON objects for full-depth Rust Arena search.
+ */
+export function serializeFilterRules(rawQuery: string): SerializedFilterRule[] {
+  return parseFilterQuery(rawQuery).map((r) => ({
+    negate: r.negate,
+    kind: r.kind,
+    op: r.op,
+    threshold: r.threshold,
+    glob: r.globRaw,
+    text: r.text,
+  }));
+}
+
+function splitFilterTokens(query: string): string[] {
+  return query
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Returns true when all whitespace-delimited tokens in `chipQuery` are present in `currentQuery`.
+ */
+export function isFilterTokenActive(currentQuery: string, chipQuery: string): boolean {
+  const chipTokens = splitFilterTokens(chipQuery);
+  if (chipTokens.length === 0) return false;
+  const existing = new Set(splitFilterTokens(currentQuery).map((t) => t.toLowerCase()));
+  return chipTokens.every((t) => existing.has(t.toLowerCase()));
+}
+
+/**
+ * Combines or removes a quick-filter chip token without clobbering other active filter criteria.
+ */
+export function toggleFilterToken(currentQuery: string, chipQuery: string): string {
+  const chipTokens = splitFilterTokens(chipQuery);
+  if (chipTokens.length === 0) return currentQuery;
+
+  const existing = splitFilterTokens(currentQuery);
+  const chipSet = new Set(chipTokens.map((t) => t.toLowerCase()));
+  const active = isFilterTokenActive(currentQuery, chipQuery);
+
+  if (active) {
+    return existing.filter((t) => !chipSet.has(t.toLowerCase())).join(' ');
+  }
+
+  const existingLower = new Set(existing.map((t) => t.toLowerCase()));
+  const appended = [...existing];
+  for (const ct of chipTokens) {
+    if (!existingLower.has(ct.toLowerCase())) {
+      appended.push(ct);
+    }
+  }
+  return appended.join(' ');
+}
+

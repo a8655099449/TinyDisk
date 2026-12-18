@@ -133,8 +133,10 @@ export const MACOS_PRESET: DrivePreset = {
         d('Downloads', pHome, (pDl) => [
           f('macOS_15.3_Universal_Installer.pkg', 13.6 * GB, 88, pDl),
           f('Blender_4.3_Assets_Bundle.zip', 6.4 * GB, 21, pDl),
+          f('Blender_4.3_Assets_Bundle (1).zip', 6.4 * GB, 75, pDl),
           f('DesignSystem_Master_2026.psd', 2.9 * GB, 9, pDl),
           f('Quarterly_Audit_Report.pdf', 420 * MB, 15, pDl),
+          d('Archive_Temp_Empty', pDl, () => []),
         ]),
       ]),
     ]),
@@ -223,8 +225,10 @@ export const WINDOWS_PRESET: DrivePreset = {
         ]),
         d('Downloads', pAdmin, (pDl) => [
           f('Win11_24H2_Enterprise_x64.iso', 6.8 * GB, 210, pDl),
+          f('Win11_24H2_Enterprise_x64_Backup.iso', 6.8 * GB, 290, pDl),
           f('CUDA_12.6_Win11_Local.exe', 4.2 * GB, 75, pDl),
           f('Dataset_Training_Shards.7z', 15.6 * GB, 33, pDl),
+          d('Unpacked_Old_Cache', pDl, () => []),
         ]),
       ]),
     ]),

@@ -11,6 +11,7 @@ export interface OverviewDiskItem {
   freeBytes: number;
   usedBytes: number;
   isScanned: boolean;
+  excludeFromTotal?: boolean;
 }
 
 interface DiskOverviewViewProps {
@@ -44,9 +45,11 @@ export const DiskOverviewView: React.FC<DiskOverviewViewProps> = ({
   const activeDisk =
     disks.find((d) => d.id === selectedDiskId) ?? (disks.length > 0 ? disks[0] : null);
 
-  const totalAllBytes = disks.reduce((acc, d) => acc + d.totalBytes, 0);
-  const usedAllBytes = disks.reduce((acc, d) => acc + d.usedBytes, 0);
-  const freeAllBytes = disks.reduce((acc, d) => acc + d.freeBytes, 0);
+  const countableDisks = disks.filter((d) => !d.excludeFromTotal);
+  const summaryDisks = countableDisks.length > 0 ? countableDisks : disks;
+  const totalAllBytes = summaryDisks.reduce((acc, d) => acc + d.totalBytes, 0);
+  const usedAllBytes = summaryDisks.reduce((acc, d) => acc + d.usedBytes, 0);
+  const freeAllBytes = summaryDisks.reduce((acc, d) => acc + d.freeBytes, 0);
 
   return (
     <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
@@ -80,7 +83,7 @@ export const DiskOverviewView: React.FC<DiskOverviewViewProps> = ({
             {disks.length > 0 && totalAllBytes > 0 && (
               <div className="p-3.5 rounded-xl bg-white dark:bg-[#171A22] border border-slate-200/85 dark:border-[#242936] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 <div className="h-2.5 w-full rounded-full overflow-hidden flex gap-[2px] bg-slate-100 dark:bg-[#232834]">
-                  {disks.map((disk, idx) => {
+                  {summaryDisks.map((disk, idx) => {
                     const share = (disk.usedBytes / totalAllBytes) * 100;
                     const color = DRIVE_SEGMENT_COLORS[idx % DRIVE_SEGMENT_COLORS.length];
                     return (
@@ -95,7 +98,7 @@ export const DiskOverviewView: React.FC<DiskOverviewViewProps> = ({
                 </div>
 
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-slate-600 dark:text-slate-400">
-                  {disks.map((disk, idx) => {
+                  {summaryDisks.map((disk, idx) => {
                     const color = DRIVE_SEGMENT_COLORS[idx % DRIVE_SEGMENT_COLORS.length];
                     return (
                       <span key={`key-${disk.id}`} className="inline-flex items-center gap-1.5">

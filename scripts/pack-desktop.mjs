@@ -126,8 +126,8 @@ render(1280, 800, sys.argv[2])
   }
 }
 
-function packMacOS({ rootDir, tag, outputDir }) {
-  const target = 'aarch64-apple-darwin';
+function packMacOS({ rootDir, tag, outputDir, target = 'aarch64-apple-darwin' }) {
+  const archLabel = target.startsWith('x86_64') ? 'x64' : 'aarch64';
   runCommand(
     'npx',
     ['--yes', `@tauri-apps/cli@${TAURI_CLI_VERSION}`, 'build', '--ci', '--target', target, '--bundles', 'app'],
@@ -164,7 +164,7 @@ function packMacOS({ rootDir, tag, outputDir }) {
     fs.writeFileSync(readmePath, readmeText, 'utf8');
 
     const bgTiff = generateRetinaDmgBackground(tempDir);
-    const dmgOut = path.join(outputDir, `TinyDisk_${tag}_aarch64.dmg`);
+    const dmgOut = path.join(outputDir, `TinyDisk_${tag}_${archLabel}.dmg`);
     const dmgbuildBin = process.env.DMGBUILD_BIN || 'dmgbuild';
     const settingsPath = path.join(rootDir, 'scripts', 'dmgsettings.py');
 
@@ -195,12 +195,14 @@ function main() {
   const tag = args.tag || 'v0.1.0';
   const outputDir = path.resolve(rootDir, args['output-dir'] || 'release-out');
 
+  const target = args.target || (platform === 'windows' ? 'x86_64-pc-windows-msvc' : 'aarch64-apple-darwin');
+
   fs.mkdirSync(outputDir, { recursive: true });
 
   if (platform === 'windows') {
     packWindows({ rootDir, tag, outputDir });
   } else if (platform === 'macos') {
-    packMacOS({ rootDir, tag, outputDir });
+    packMacOS({ rootDir, tag, outputDir, target });
   } else {
     throw new Error(`Unsupported platform "${platform}" (expected windows or macos)`);
   }

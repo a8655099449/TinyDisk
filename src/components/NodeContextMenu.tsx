@@ -1,12 +1,15 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Archive,
   ArrowDownRight,
   ArrowUpRight,
   Copy,
   ExternalLink,
+  Flame,
   Folder,
   FolderOpen,
   FolderSearch,
+  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { DiskNode } from '../types/disk';
@@ -25,8 +28,11 @@ interface NodeContextMenuProps {
   onOpenItem: (node: DiskNode) => void;
   onRevealInFolder: (node: DiskNode) => void;
   onLocateInTreemap?: (node: DiskNode) => void;
+  onRescanSubtree?: (node: DiskNode) => void;
+  onArchiveAndClean?: (node: DiskNode) => void;
   onCopyPath: (node: DiskNode) => void;
   onMoveToTrash: (node: DiskNode) => void;
+  onPermanentDelete?: (node: DiskNode) => void;
 }
 
 export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
@@ -41,11 +47,15 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
   onOpenItem,
   onRevealInFolder,
   onLocateInTreemap,
+  onRescanSubtree,
+  onArchiveAndClean,
   onCopyPath,
   onMoveToTrash,
+  onPermanentDelete,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
+  const [confirmPermanent, setConfirmPermanent] = useState(false);
 
   useLayoutEffect(() => {
     const el = menuRef.current;
@@ -58,7 +68,7 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
       left: Math.min(Math.max(pad, x), maxLeft),
       top: Math.min(Math.max(pad, y), maxTop),
     });
-  }, [x, y, node.id]);
+  }, [x, y, node.id, confirmPermanent]);
 
   useEffect(() => {
     const handlePointerDown = (e: MouseEvent) => {
@@ -96,7 +106,7 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
       data-testid="node-context-menu"
       style={{ left: pos.left, top: pos.top }}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 w-60 rounded-lg border border-slate-200/95 dark:border-[#2E364A] bg-white/98 dark:bg-[#191D27]/98 backdrop-blur-md shadow-xl py-1.5 text-xs select-none"
+      className="fixed z-50 w-64 rounded-lg border border-slate-200/95 dark:border-[#2E364A] bg-white/98 dark:bg-[#191D27]/98 backdrop-blur-md shadow-xl py-1.5 text-xs select-none"
     >
       {/* Header identity strip */}
       <div className="px-3 py-1.5 border-b border-slate-100 dark:border-[#242B3B] flex items-center gap-2">
@@ -159,6 +169,18 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
           <span>打开所在目录</span>
         </button>
 
+        {node.isDir && onRescanSubtree && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => runAndClose(() => onRescanSubtree(node))}
+            className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#242A39] transition-colors cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-slate-400" aria-hidden="true" />
+            <span>局部快速刷新此目录</span>
+          </button>
+        )}
+
         {!node.isDir && onLocateInTreemap && (
           <button
             type="button"
@@ -184,6 +206,18 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
 
       {canDelete && (
         <div className="pt-1 border-t border-slate-100 dark:border-[#242B3B]">
+          {onArchiveAndClean && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => runAndClose(() => onArchiveAndClean(node))}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors cursor-pointer"
+            >
+              <Archive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>压缩归档 (.tar.gz) 并释放原项</span>
+            </button>
+          )}
+
           <button
             type="button"
             role="menuitem"
@@ -193,6 +227,30 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
             <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>{isNativeTauri ? '移入系统回收站' : '移除此项 (预览模拟)'}</span>
           </button>
+
+          {onPermanentDelete && (
+            !confirmPermanent ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => setConfirmPermanent(true)}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors cursor-pointer"
+              >
+                <Flame className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>永久彻底删除（绕过回收站）</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runAndClose(() => onPermanentDelete(node))}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left font-semibold bg-red-600 text-white hover:bg-red-700 transition-colors cursor-pointer"
+              >
+                <Flame className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>再次点击确认永久删除！</span>
+              </button>
+            )
+          )}
         </div>
       )}
     </div>

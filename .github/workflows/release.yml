@@ -22,8 +22,10 @@ on:
         type: choice
         options:
           - windows-and-macos
+          - windows-and-macos-all
           - windows-only
           - macos-only
+          - macos-intel
 
 permissions:
   contents: write
@@ -70,6 +72,15 @@ jobs:
         with:
           node-version: 22
 
+      - name: Run quality gate (TypeScript lint & unit tests)
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          npm install --legacy-peer-deps
+          npm run lint
+          npx --yes tsx --test src/utils/*.test.ts
+          node --test scripts/bump-version.test.mjs
+
       - name: Compute target release version
         id: ver
         if: steps.check.outputs.should_release == 'true'
@@ -94,6 +105,12 @@ jobs:
               ;;
             macos-only)
               MATRIX='[{"platform":"macos","runner":"macos-latest","target":"aarch64-apple-darwin"}]'
+              ;;
+            macos-intel)
+              MATRIX='[{"platform":"macos","runner":"macos-13","target":"x86_64-apple-darwin"}]'
+              ;;
+            windows-and-macos-all)
+              MATRIX='[{"platform":"windows","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"platform":"macos","runner":"macos-latest","target":"aarch64-apple-darwin"},{"platform":"macos","runner":"macos-13","target":"x86_64-apple-darwin"}]'
               ;;
             *)
               MATRIX='[{"platform":"windows","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"platform":"macos","runner":"macos-latest","target":"aarch64-apple-darwin"}]'
@@ -152,13 +169,14 @@ jobs:
         run: |
           node scripts/pack-desktop.mjs \
             --platform=${{ matrix.platform }} \
+            --target=${{ matrix.target }} \
             --tag=${{ needs.prepare.outputs.tag }} \
             --output-dir=release-out
 
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: tinydisk-${{ matrix.platform }}
+          name: tinydisk-${{ matrix.platform }}-${{ matrix.target }}
           path: release-out/*
           if-no-files-found: error
 

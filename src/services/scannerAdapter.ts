@@ -1,4 +1,12 @@
-import { DiskNode, ScanProgressPayload, VolumeInfo } from '../types/disk';
+import {
+  DevCacheItem,
+  DiskNode,
+  DuplicateGroup,
+  EmptyDirItem,
+  ScanProgressPayload,
+  SerializedFilterRule,
+  VolumeInfo,
+} from '../types/disk';
 import { buildTreeFromRelativeFiles, RawScannedFile } from '../utils/treemapEngine';
 
 type TauriUnlistenFn = () => void;
@@ -97,7 +105,8 @@ export async function scanNativeDirectory(
   targetPath: string,
   onProgress?: (payload: ScanProgressPayload) => void,
   onSnapshot?: (partialTree: DiskNode) => void,
-  skipDevCaches = true
+  skipDevCaches = true,
+  customSkipNames?: string[]
 ): Promise<DiskNode> {
   let unlistenProgress: TauriUnlistenFn | undefined;
   let unlistenSnapshot: TauriUnlistenFn | undefined;
@@ -118,6 +127,8 @@ export async function scanNativeDirectory(
       targetPath,
       maxTreeDepth: 6,
       skipDevCaches,
+      customSkipNames:
+        customSkipNames && customSkipNames.length > 0 ? customSkipNames : undefined,
     });
   } finally {
     unlistenProgress?.();
@@ -135,6 +146,46 @@ export async function getNativeSubtree(
     rootPath,
     targetPath,
     maxTreeDepth,
+  });
+}
+
+export async function getNativeLargestFiles(
+  rootPath: string,
+  scopePath: string,
+  limit = 500
+): Promise<DiskNode[] | null> {
+  if (!isTauriDesktop()) return null;
+  return tauriInvoke<DiskNode[] | null>('get_largest_files', {
+    rootPath,
+    scopePath,
+    limit,
+  });
+}
+
+export async function queryNativeArenaFiles(
+  rootPath: string,
+  scopePath: string,
+  rules: SerializedFilterRule[],
+  limit = 500
+): Promise<DiskNode[] | null> {
+  if (!isTauriDesktop()) return null;
+  return tauriInvoke<DiskNode[] | null>('query_arena_files', {
+    rootPath,
+    scopePath,
+    rules,
+    limit,
+  });
+}
+
+export async function scanNativeDevCaches(
+  targetPath: string,
+  customSkipNames?: string[]
+): Promise<DevCacheItem[]> {
+  if (!isTauriDesktop()) return [];
+  return tauriInvoke<DevCacheItem[]>('scan_dev_caches', {
+    targetPath,
+    customSkipNames:
+      customSkipNames && customSkipNames.length > 0 ? customSkipNames : undefined,
   });
 }
 
@@ -156,6 +207,81 @@ export async function revealInNativeFolder(targetPath: string): Promise<void> {
 export async function moveItemToNativeTrash(targetPath: string): Promise<void> {
   if (!isTauriDesktop()) return;
   await tauriInvoke<void>('move_to_trash', { targetPath });
+}
+
+export async function moveItemsToNativeTrash(targetPaths: string[]): Promise<string[]> {
+  if (!isTauriDesktop()) return targetPaths;
+  return tauriInvoke<string[]>('move_items_to_trash', { targetPaths });
+}
+
+export async function findNativeDuplicateFiles(
+  targetPath: string,
+  minSizeBytes = 1024 * 1024,
+  maxGroups = 80
+): Promise<DuplicateGroup[]> {
+  if (!isTauriDesktop()) return [];
+  return tauriInvoke<DuplicateGroup[]>('find_duplicate_files', {
+    targetPath,
+    minSizeBytes,
+    maxGroups,
+  });
+}
+
+export async function listNativeEmptyDirs(
+  rootPath: string,
+  limit = 200
+): Promise<EmptyDirItem[]> {
+  if (!isTauriDesktop()) return [];
+  return tauriInvoke<EmptyDirItem[]>('list_empty_dirs', {
+    rootPath,
+    limit,
+  });
+}
+
+export async function permanentlyDeleteNativeItems(
+  targetPaths: string[]
+): Promise<string[]> {
+  if (!isTauriDesktop()) return targetPaths;
+  return tauriInvoke<string[]>('permanently_delete_items', { targetPaths });
+}
+
+export interface NativeArchiveResult {
+  archivePath: string;
+  archiveBytes: number;
+  originalBytes: number;
+  savedBytes: number;
+}
+
+export async function archiveAndCleanNativePath(
+  targetPath: string
+): Promise<NativeArchiveResult> {
+  return tauriInvoke<NativeArchiveResult>('archive_and_clean_path', { targetPath });
+}
+
+export async function rescanNativeSubtree(
+  targetPath: string,
+  skipDevCaches = true,
+  customSkipNames?: string[]
+): Promise<DiskNode | null> {
+  if (!isTauriDesktop()) return null;
+  return tauriInvoke<DiskNode>('rescan_subtree', {
+    targetPath,
+    skipDevCaches,
+    customSkipNames:
+      customSkipNames && customSkipNames.length > 0 ? customSkipNames : undefined,
+  });
+}
+
+export async function listenNativeFileDrop(
+  onDropPaths: (paths: string[]) => void
+): Promise<TauriUnlistenFn> {
+  if (!isTauriDesktop()) return () => {};
+  return tauriListen<{ paths?: string[] } | string[]>('tauri://drag-drop', (payload) => {
+    const paths = Array.isArray(payload) ? payload : payload?.paths;
+    if (paths && paths.length > 0) {
+      onDropPaths(paths);
+    }
+  });
 }
 
 export async function scanBrowserDirectoryHandle(
