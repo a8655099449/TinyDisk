@@ -1,8 +1,8 @@
 [package]
-name = "spacesniffer"
+name = "tinydisk"
 version = "0.1.0"
-description = "Cross-platform (<2MB) SpaceSniffer Disk Space Analyzer for Windows and macOS"
-authors = ["SpaceSniffer Contributors"]
+description = "TinyDisk - Ultra-lightweight cross-platform disk space analyzer for Windows and macOS"
+authors = ["TinyDisk Contributors"]
 edition = "2021"
 
 [build-dependencies]

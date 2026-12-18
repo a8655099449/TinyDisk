@@ -39,11 +39,12 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
 
   const sharePercent =
     viewRoot.size > 0 ? Math.min(100, (activeNode.size / viewRoot.size) * 100) : 0;
+  const isAggregatedCluster = activeNode.id.startsWith('agg-');
   const canDrillDown =
     activeNode.isDir &&
     activeNode.path !== viewRoot.path &&
     (activeNode.children?.length ?? 0) > 0;
-  const canDelete = activeNode.path !== viewRoot.path;
+  const canDelete = activeNode.path !== viewRoot.path && !isAggregatedCluster;
 
   const subItems = (activeNode.isDir ? activeNode.children : viewRoot.children)?.slice(0, 10) ?? [];
 

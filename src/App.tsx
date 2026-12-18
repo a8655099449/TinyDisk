@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HardDrive, FolderOpen, Loader2 } from 'lucide-react';
+import { HardDrive, FolderOpen, Loader2, Square } from 'lucide-react';
 import { AnalyzerToolbar, TargetOption } from './components/AnalyzerToolbar';
 import { TreemapCanvasView } from './components/TreemapCanvasView';
 import { InspectorSidebar } from './components/InspectorSidebar';
@@ -20,6 +20,7 @@ import {
 import { filterDiskTree, formatBytes } from './utils/filterParser';
 import { findNodeByPath, removeNodeByPath } from './utils/treemapEngine';
 import {
+  cancelNativeScan,
   isTauriDesktop,
   listSystemVolumes,
   moveItemToNativeTrash,
@@ -42,6 +43,7 @@ export default function App() {
   const [scannedTreeMap, setScannedTreeMap] = useState<Record<string, DiskNode>>({});
 
   const [isScanning, setIsScanning] = useState(false);
+  const [skipDevCaches, setSkipDevCaches] = useState<boolean>(true);
   const [scanProgress, setScanProgress] = useState<ScanProgressPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -57,6 +59,8 @@ export default function App() {
   const [isDark, setIsDark] = useState<boolean>(true);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const userDrilledDuringScanRef = useRef<boolean>(false);
+  const activeScanTokenRef = useRef<number>(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -72,23 +76,70 @@ export default function App() {
       });
   }, [isNative]);
 
-  const runNativeScan = useCallback(async (pathToScan: string) => {
-    setErrorBanner(null);
-    setIsScanning(true);
-    setScanProgress({ filesScanned: 0, bytesScanned: 0, currentPath: pathToScan });
-    try {
-      const tree = await scanNativeDirectory(pathToScan, (p) => setScanProgress(p));
-      setScannedTreeMap((prev) => ({ ...prev, [pathToScan]: tree }));
+  const runNativeScan = useCallback(
+    async (pathToScan: string, skipCachesOverride?: boolean) => {
+      const effectiveSkip = skipCachesOverride ?? skipDevCaches;
+      const token = ++activeScanTokenRef.current;
+      userDrilledDuringScanRef.current = false;
+
+      setErrorBanner(null);
+      setIsScanning(true);
       setTargetValue(pathToScan);
-      setViewPath(tree.path);
+      setViewPath(pathToScan);
       setSelectedNodeId(null);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsScanning(false);
-      setScanProgress(null);
+      setScanProgress({
+        filesScanned: 0,
+        bytesScanned: 0,
+        currentPath: pathToScan,
+        skippedDirs: 0,
+      });
+
+      try {
+        const tree = await scanNativeDirectory(
+          pathToScan,
+          (p) => {
+            if (activeScanTokenRef.current === token) {
+              setScanProgress(p);
+            }
+          },
+          (partialTree) => {
+            if (activeScanTokenRef.current !== token) return;
+            setScannedTreeMap((prev) => ({ ...prev, [pathToScan]: partialTree }));
+            if (!userDrilledDuringScanRef.current) {
+              setViewPath(partialTree.path);
+            }
+          },
+          effectiveSkip
+        );
+
+        if (activeScanTokenRef.current !== token) return;
+        setScannedTreeMap((prev) => ({ ...prev, [pathToScan]: tree }));
+        if (!userDrilledDuringScanRef.current) {
+          setViewPath(tree.path);
+        }
+      } catch (err) {
+        if (activeScanTokenRef.current !== token) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('SCAN_CANCELLED')) {
+          setErrorBanner(msg);
+        }
+      } finally {
+        if (activeScanTokenRef.current === token) {
+          setIsScanning(false);
+          setScanProgress(null);
+        }
+      }
+    },
+    [skipDevCaches]
+  );
+
+  const handleToggleSkipDevCaches = useCallback(() => {
+    const next = !skipDevCaches;
+    setSkipDevCaches(next);
+    if (isNative && targetValue && !targetValue.startsWith('preset:')) {
+      void runNativeScan(targetValue, next);
     }
-  }, []);
+  }, [isNative, runNativeScan, skipDevCaches, targetValue]);
 
   const activeDriveRoot: DiskNode | null = useMemo(() => {
     if (targetValue === 'preset:macos') return macosRoot;
@@ -120,7 +171,6 @@ export default function App() {
       if (childPath === ancestorPath) return true;
       const trimmed = ancestorPath.replace(/[/\\]+$/, '');
       if (!trimmed) {
-        // Unix root "/"
         return childPath.startsWith('/');
       }
       return (
@@ -168,7 +218,7 @@ export default function App() {
     if (!val) return;
     setErrorBanner(null);
     if (isNative) {
-      if (scannedTreeMap[val]) {
+      if (scannedTreeMap[val] && !isScanning) {
         setTargetValue(val);
         setViewPath(scannedTreeMap[val].path);
         setSelectedNodeId(null);
@@ -265,6 +315,13 @@ export default function App() {
 
   const handleDrillDown = (node: DiskNode) => {
     if (!node.isDir) return;
+    if (isScanning) {
+      userDrilledDuringScanRef.current = node.path !== activeDriveRoot?.path;
+      setViewPath(node.path);
+      setSelectedNodeId(node.id);
+      if (viewMode !== 'treemap') setViewMode('treemap');
+      return;
+    }
     // If drilling into a deep directory beyond initial 7-level snapshot in Tauri, scan it on demand
     if (isNative && (!node.children || node.children.length === 0) && node.size > 0) {
       setCustomTargets((prev) =>
@@ -284,6 +341,9 @@ export default function App() {
   const handleNavigateUp = () => {
     if (breadcrumbs.length <= 1) return;
     const parent = breadcrumbs[breadcrumbs.length - 2];
+    if (isScanning) {
+      userDrilledDuringScanRef.current = parent.path !== activeDriveRoot?.path;
+    }
     setViewPath(parent.path);
     setSelectedNodeId(parent.id);
   };
@@ -313,7 +373,6 @@ export default function App() {
         await moveItemToNativeTrash(node.path);
       }
 
-      // Immediately update active in-memory tree so treemap reflows in 1ms
       if (targetValue === 'preset:macos') {
         setMacosRoot((prev) => removeNodeByPath(prev, node.path));
       } else if (targetValue === 'preset:windows') {
@@ -349,6 +408,7 @@ export default function App() {
         targetOptions={targetOptions}
         isNativeTauri={isNative}
         isScanning={isScanning}
+        skipDevCaches={skipDevCaches}
         breadcrumbs={breadcrumbs}
         filterQuery={filterQuery}
         maxDepth={maxDepth}
@@ -362,6 +422,7 @@ export default function App() {
         onRescan={() => {
           if (isNative && targetValue) void runNativeScan(targetValue);
         }}
+        onToggleSkipDevCaches={handleToggleSkipDevCaches}
         onNavigateBreadcrumb={handleDrillDown}
         onNavigateUp={handleNavigateUp}
         onChangeFilter={setFilterQuery}
@@ -371,6 +432,50 @@ export default function App() {
         onToggleInspector={() => setShowInspector((s) => !s)}
         onToggleTheme={() => setIsDark((d) => !d)}
       />
+
+      {/* Compact Non-Blocking ~32px Streaming Scan Status Strip (No Fullscreen Backdrop!) */}
+      {isScanning && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="h-8 px-3 bg-amber-500/10 dark:bg-amber-500/12 border-b border-amber-500/25 flex items-center justify-between gap-3 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Loader2 className="w-3.5 h-3.5 text-amber-500 animate-spin shrink-0" aria-hidden="true" />
+            <span className="font-semibold text-slate-900 dark:text-amber-200 whitespace-nowrap shrink-0">
+              正在扫描…
+            </span>
+            {scanProgress && (
+              <>
+                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0">
+                  已索引 {scanProgress.filesScanned.toLocaleString()} 个文件 ·{' '}
+                  {formatBytes(scanProgress.bytesScanned)}
+                  {(scanProgress.skippedDirs ?? 0) > 0
+                    ? ` · 已跳过 ${(scanProgress.skippedDirs ?? 0).toLocaleString()} 个缓存目录`
+                    : ''}
+                </span>
+                <span className="text-slate-400 dark:text-slate-600 shrink-0" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {scanProgress.currentPath}
+                </span>
+              </>
+            )}
+          </div>
+
+          {isNative && (
+            <button
+              type="button"
+              onClick={() => void cancelNativeScan()}
+              className="inline-flex items-center gap-1 h-6 px-2.5 text-xs font-semibold rounded bg-rose-600 hover:bg-rose-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
+              <span>停止扫描</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {errorBanner && (
         <div
@@ -388,88 +493,79 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Desktop Viewport */}
+      {/* Main Desktop Viewport — Renders Treemap Live as Snapshots Stream In */}
       <main className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-        {isScanning && (
-          <div className="absolute inset-0 z-30 bg-slate-950/65 backdrop-blur-xs flex flex-col items-center justify-center p-6 text-center text-white">
-            <Loader2 className="w-7 h-7 text-amber-400 animate-spin" aria-hidden="true" />
-            <div className="mt-3 text-sm font-semibold">正在高速扫描目录…</div>
-            {scanProgress && (
-              <div className="mt-1.5 text-xs font-mono tabular-nums text-slate-300 space-y-1 max-w-lg">
-                <div>
-                  已索引 {scanProgress.filesScanned.toLocaleString()} 个文件 ·{' '}
-                  {formatBytes(scanProgress.bytesScanned)}
-                </div>
-                <div className="truncate text-[11px] text-slate-400">
-                  {scanProgress.currentPath}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
         {!viewRoot ? (
-          /* Native Desktop Launch Screen: Select Disk or Directory to Scan */
-          <div className="flex-1 flex flex-col items-center justify-center p-6 overflow-y-auto">
-            <div className="w-full max-w-xl space-y-5">
-              <div className="text-center">
-                <h1 className="text-lg font-bold text-slate-900 dark:text-white">
-                  选择要分析的磁盘或文件夹
-                </h1>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  点击下方磁盘分区或指定任意目录即可开始空间树图扫描
-                </p>
-              </div>
-
-              {volumes.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {volumes.map((vol) => {
-                    const used = Math.max(0, vol.totalBytes - vol.freeBytes);
-                    const usedPct =
-                      vol.totalBytes > 0
-                        ? Math.min(100, (used / vol.totalBytes) * 100)
-                        : 0;
-                    return (
-                      <button
-                        key={vol.mountPoint}
-                        type="button"
-                        onClick={() => void runNativeScan(vol.mountPoint)}
-                        className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-amber-500/60 text-left transition-colors cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2.5">
-                          <HardDrive className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
-                          <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                            {vol.name}
-                          </span>
-                        </div>
-                        <div className="mt-2.5 h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                          <div
-                            style={{ width: `${usedPct}%` }}
-                            className="h-full bg-amber-500"
-                          />
-                        </div>
-                        <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          <span>已用 {formatBytes(used, 0)}</span>
-                          <span>剩余 {formatBytes(vol.freeBytes, 0)}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
+          isScanning ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+              <Loader2 className="w-6 h-6 text-amber-500 animate-spin" aria-hidden="true" />
+              <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
+                正在读取目录结构，实时分区图即将呈现…
+              </p>
+            </div>
+          ) : (
+            /* Native Desktop Launch Screen: Select Disk or Directory to Scan */
+            <div className="flex-1 flex flex-col items-center justify-center p-6 overflow-y-auto">
+              <div className="w-full max-w-xl space-y-5">
+                <div className="text-center">
+                  <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+                    TinyDisk 磁盘空间分析
+                  </h1>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    点击下方磁盘分区或指定任意目录即可开始实时流式空间树图扫描
+                  </p>
                 </div>
-              )}
 
-              <div className="flex justify-center">
-                <button
-                  type="button"
-                  onClick={handlePickFolder}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors cursor-pointer"
-                >
-                  <FolderOpen className="w-4 h-4" aria-hidden="true" />
-                  <span>浏览并选择文件夹…</span>
-                </button>
+                {volumes.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {volumes.map((vol) => {
+                      const used = Math.max(0, vol.totalBytes - vol.freeBytes);
+                      const usedPct =
+                        vol.totalBytes > 0
+                          ? Math.min(100, (used / vol.totalBytes) * 100)
+                          : 0;
+                      return (
+                        <button
+                          key={vol.mountPoint}
+                          type="button"
+                          onClick={() => void runNativeScan(vol.mountPoint)}
+                          className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-amber-500/60 text-left transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <HardDrive className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
+                            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                              {vol.name}
+                            </span>
+                          </div>
+                          <div className="mt-2.5 h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                            <div
+                              style={{ width: `${usedPct}%` }}
+                              className="h-full bg-amber-500"
+                            />
+                          </div>
+                          <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            <span>已用 {formatBytes(used, 0)}</span>
+                            <span>剩余 {formatBytes(vol.freeBytes, 0)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    onClick={handlePickFolder}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 transition-colors cursor-pointer"
+                  >
+                    <FolderOpen className="w-4 h-4" aria-hidden="true" />
+                    <span>浏览并选择文件夹…</span>
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          )
         ) : viewMode === 'treemap' ? (
           <>
             <TreemapCanvasView
@@ -507,7 +603,7 @@ export default function App() {
       {/* Minimal Native Desktop Bottom Status Bar */}
       <footer className="h-7 px-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 text-[11px] text-slate-500 dark:text-slate-400 shrink-0 select-none">
         <div className="font-mono truncate">
-          {viewRoot ? viewRoot.path : '未选择目录'}
+          {viewRoot ? viewRoot.path : 'TinyDisk · 未选择目录'}
           {filterQuery.trim() ? ` · 过滤: ${filterQuery.trim()}` : ''}
         </div>
         {viewRoot && (

@@ -29,22 +29,39 @@ export async function pickNativeDirectory(): Promise<string | null> {
 
 export async function scanNativeDirectory(
   targetPath: string,
-  onProgress?: (payload: ScanProgressPayload) => void
+  onProgress?: (payload: ScanProgressPayload) => void,
+  onSnapshot?: (partialTree: DiskNode) => void,
+  skipDevCaches = true
 ): Promise<DiskNode> {
-  let unlisten: UnlistenFn | undefined;
+  let unlistenProgress: UnlistenFn | undefined;
+  let unlistenSnapshot: UnlistenFn | undefined;
+
   if (onProgress) {
-    unlisten = await listen<ScanProgressPayload>('scan-progress', (event) => {
+    unlistenProgress = await listen<ScanProgressPayload>('scan-progress', (event) => {
       onProgress(event.payload);
     });
   }
+  if (onSnapshot) {
+    unlistenSnapshot = await listen<DiskNode>('scan-snapshot', (event) => {
+      onSnapshot(event.payload);
+    });
+  }
+
   try {
     return await invoke<DiskNode>('scan_directory', {
       targetPath,
       maxTreeDepth: 7,
+      skipDevCaches,
     });
   } finally {
-    unlisten?.();
+    unlistenProgress?.();
+    unlistenSnapshot?.();
   }
+}
+
+export async function cancelNativeScan(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await invoke<void>('cancel_scan');
 }
 
 export async function revealInNativeFolder(targetPath: string): Promise<void> {

@@ -174,7 +174,7 @@ export function matchesFilterRules(node: DiskNode, rules: ParsedFilterRule[]): b
   if (rules.length === 0) return true;
 
   // Positive glob/text rules act as OR among positive name patterns (like `*.mp4;*.mov`),
-  // while size, age, and negated rules act as AND constraints (just like SpaceSniffer).
+  // while size, age, and negated rules act as AND constraints in TinyDisk.
   const positivePatternRules = rules.filter(
     (r) => !r.negate && (r.kind === 'glob' || r.kind === 'text')
   );

@@ -38,7 +38,7 @@ test('computeSquarifiedTreemap preserves container bounds and positive dimension
   assert.equal(hasNested, true);
 });
 
-test('SpaceSniffer filter parser supports size, glob, negation, and age queries', () => {
+test('TinyDisk filter parser supports size, glob, negation, and age queries', () => {
   const rules = parseFilterQuery('>10GB; *.mov; !*Proxy*');
   assert.equal(rules.length, 3);
 
@@ -75,4 +75,61 @@ test('buildTreeFromRelativeFiles and removeNodeByPath recalculate directory size
 test('WINDOWS_PRESET and MACOS_PRESET expose valid fallback file trees', () => {
   assert.ok(MACOS_PRESET.root.size > 100 * 1024 ** 3);
   assert.ok(WINDOWS_PRESET.root.size > 200 * 1024 ** 3);
+});
+
+test('aggregated small-file clusters (agg-*) preserve file counts and stay excluded from largest-files list', () => {
+  const dirWithCluster = {
+    id: 'd-1',
+    name: 'Downloads',
+    path: '/Users/demo/Downloads',
+    size: 600_000,
+    isDir: true,
+    modifiedDaysAgo: 0,
+    extension: '',
+    category: 'archive' as const,
+    fileCount: 502,
+    children: [
+      {
+        id: 'f-1',
+        name: 'bundle.zip',
+        path: '/Users/demo/Downloads/bundle.zip',
+        size: 400_000,
+        isDir: false,
+        modifiedDaysAgo: 1,
+        extension: 'zip',
+        category: 'archive' as const,
+        fileCount: 1,
+      },
+      {
+        id: 'f-2',
+        name: 'report.pdf',
+        path: '/Users/demo/Downloads/report.pdf',
+        size: 100_000,
+        isDir: false,
+        modifiedDaysAgo: 2,
+        extension: 'pdf',
+        category: 'document' as const,
+        fileCount: 1,
+      },
+      {
+        id: 'agg-3',
+        name: '[其余 500 个较小文件]',
+        path: '/Users/demo/Downloads',
+        size: 100_000,
+        isDir: false,
+        modifiedDaysAgo: 0,
+        extension: '',
+        category: 'archive' as const,
+        fileCount: 500,
+      },
+    ],
+  };
+
+  const leafRanking = flattenLeafFiles(dirWithCluster);
+  assert.equal(leafRanking.length, 2);
+  assert.equal(leafRanking.some((f) => f.id.startsWith('agg-')), false);
+
+  const afterRemove = removeNodeByPath(dirWithCluster, '/Users/demo/Downloads/bundle.zip');
+  assert.equal(afterRemove.size, 200_000);
+  assert.equal(afterRemove.fileCount, 501);
 });

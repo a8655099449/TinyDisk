@@ -21,6 +21,7 @@ export interface ScanProgressPayload {
   filesScanned: number;
   bytesScanned: number;
   currentPath: string;
+  skippedDirs?: number;
 }
 
 export interface DiskNode {

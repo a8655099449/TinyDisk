@@ -1,6 +1,6 @@
 {
-  "name": "SpaceSniffer Cross-Platform Studio",
-  "description": "Ultra-lightweight (<2MB) Windows & macOS disk space treemap analyzer inspired by SpaceSniffer, powered by Squarified Treemaps, live local folder scanning, and downloadable Tauri v2 Rust native source.",
+  "name": "TinyDisk — 轻量极速磁盘空间分析",
+  "description": "TinyDisk 是一款体积小于 2MB 的跨平台 Windows 与 macOS 极速磁盘空间可视化分析工具，支持实时流式分区树图、智能跳过开发碎片缓存与一键空间清理。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

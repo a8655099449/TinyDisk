@@ -260,7 +260,7 @@ export function removeNodeByPath(root: DiskNode, targetPath: string): DiskNode {
       if (kept && (kept.size > 0 || !kept.isDir)) {
         nextChildren.push(kept);
         totalSize += kept.size;
-        totalFiles += kept.isDir ? kept.fileCount : 1;
+        totalFiles += kept.fileCount || 1;
       }
     }
 
@@ -280,7 +280,9 @@ export function flattenLeafFiles(root: DiskNode): DiskNode[] {
   const files: DiskNode[] = [];
   function walk(n: DiskNode) {
     if (!n.isDir) {
-      files.push(n);
+      if (!n.id.startsWith('agg-')) {
+        files.push(n);
+      }
       return;
     }
     for (const c of n.children ?? []) {

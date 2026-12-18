@@ -66,7 +66,7 @@ export const MACOS_PRESET: DrivePreset = {
           d('Developer', pLib, (pDev) => [
             d('Xcode', pDev, (pXcode) => [
               d('DerivedData', pXcode, (pDD) => [
-                f('SpaceSnifferMac-BuildArtifacts.pack', 14.2 * GB, 5, pDD),
+                f('TinyDiskMac-BuildArtifacts.pack', 14.2 * GB, 5, pDD),
                 f('iOS_Simulator_IndexStore.db', 9.6 * GB, 18, pDD),
               ]),
               d('iOS DeviceSupport', pXcode, (pDS) => [
@@ -95,7 +95,7 @@ export const MACOS_PRESET: DrivePreset = {
               f('debug-incremental-deps.rlib', 12.6 * GB, 1, pTarget),
               f('llvm-bitcode-cache.rmeta', 5.1 * GB, 7, pTarget),
             ]),
-            f('spacesniffer-macos-arm64.dmg', 1.4 * MB, 0, pRust),
+            f('tinydisk-macos-arm64.dmg', 1.4 * MB, 0, pRust),
           ]),
           d('web-monorepo', pWs, (pWeb) => [
             d('node_modules', pWeb, (pNm) => [
@@ -176,11 +176,11 @@ export const WINDOWS_PRESET: DrivePreset = {
           f('Tutorial_Final_Export.mp4', 7.4 * GB, 5, pVid),
         ]),
         d('Projects', pAdmin, (pProj) => [
-          d('tauri-spacesniffer', pProj, (pTauri) => [
+          d('tauri-tinydisk', pProj, (pTauri) => [
             d('target', pTauri, (pTarget) => [
               f('x86_64-pc-windows-msvc-deps.rlib', 11.2 * GB, 0, pTarget),
             ]),
-            f('spacesniffer-win-x64.exe', 1.35 * MB, 0, pTauri),
+            f('tinydisk-win-x64.exe', 1.35 * MB, 0, pTauri),
           ]),
           d('unreal-prototype', pProj, (pUe) => [
             f('DerivedDataCache_Shared.dat', 27.6 * GB, 48, pUe),
