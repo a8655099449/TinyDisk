@@ -1,0 +1,262 @@
+name: Release - TinyDisk Desktop (Windows & macOS)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: '版本号覆盖（默认 auto 按逢 10 进 1 自动算号，或手动填写如 v0.2.0）'
+        required: false
+        default: 'auto'
+        type: string
+      platforms:
+        description: '构建目标平台'
+        required: false
+        default: 'windows-and-macos'
+        type: choice
+        options:
+          - windows-and-macos
+          - windows-only
+          - macos-only
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tinydisk-auto-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Release Version & Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      prev_tag: ${{ steps.ver.outputs.prev_tag }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+
+    steps:
+      - name: Check skip directives
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" ]] && [[ "$COMMIT_MSG" == *"[skip release]"* || "$COMMIT_MSG" == *"[skip ci]"* ]]; then
+            echo "Skip marker detected in commit message; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository with full history and tags
+        if: steps.check.outputs.should_release == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        if: steps.check.outputs.should_release == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Compute target release version
+        id: ver
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        env:
+          OVERRIDE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.version_override || 'auto' }}
+        run: |
+          node scripts/bump-version.mjs \
+            --override="${OVERRIDE_INPUT}" \
+            --github-output="$GITHUB_OUTPUT"
+
+      - name: Resolve build matrix
+        id: matrix
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        env:
+          PLATFORMS_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.platforms || 'windows-and-macos' }}
+        run: |
+          case "$PLATFORMS_INPUT" in
+            windows-only)
+              MATRIX='[{"platform":"windows","runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
+              ;;
+            macos-only)
+              MATRIX='[{"platform":"macos","runner":"macos-latest","target":"aarch64-apple-darwin"}]'
+              ;;
+            *)
+              MATRIX='[{"platform":"windows","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"platform":"macos","runner":"macos-latest","target":"aarch64-apple-darwin"}]'
+              ;;
+          esac
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  build-desktop:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          cache-on-failure: true
+
+      - name: Install frontend dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Synchronize release version across 4 project files
+        run: node scripts/bump-version.mjs --override="${{ needs.prepare.outputs.tag }}" --write
+
+      - name: Setup Python dmgbuild toolchain (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          python3 -m venv /tmp/dmgbuild-venv
+          /tmp/dmgbuild-venv/bin/pip install --upgrade pip dmgbuild Pillow
+          echo "DMGBUILD_BIN=/tmp/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
+          echo "DMGBUILD_PYTHON=/tmp/dmgbuild-venv/bin/python3" >> "$GITHUB_ENV"
+
+      - name: Build and package TinyDisk desktop artifacts
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          node scripts/pack-desktop.mjs \
+            --platform=${{ matrix.platform }} \
+            --tag=${{ needs.prepare.outputs.tag }} \
+            --output-dir=release-out
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinydisk-${{ matrix.platform }}
+          path: release-out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & Advance Version
+    needs: [prepare, build-desktop]
+    if: needs.prepare.outputs.should_release == 'true' && needs.build-desktop.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p release-final
+          cp release-artifacts/* release-final/
+          (
+            cd release-final
+            LC_ALL=C sha256sum TinyDisk_* > SHA256SUMS.txt
+          )
+          ls -lh release-final
+          cat release-final/SHA256SUMS.txt
+
+      - name: Finalize Chinese Release Notes with macOS install guide
+        run: |
+          node scripts/bump-version.mjs \
+            --finalize-doc="${{ needs.prepare.outputs.tag }}" \
+            --prev-tag="${{ needs.prepare.outputs.prev_tag }}" \
+            --output-body=release-body.md \
+            --repo="${{ github.repository }}"
+
+      - name: Publish official GitHub Release
+        id: gh_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: TinyDisk ${{ needs.prepare.outputs.tag }}
+          body_path: release-body.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-final/*
+
+      - name: Archive release doc, update CHANGELOG.md, and advance to next dev version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main
+          git checkout main
+          git reset --hard origin/main
+
+          node scripts/bump-version.mjs \
+            --advance-after-release="${RELEASE_TAG}" \
+            --prev-tag="${PREV_TAG}"
+
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src/constants/version.ts CHANGELOG.md docs/releases/
+          if git diff --cached --quiet; then
+            echo "No version or release doc changes to commit."
+          else
+            git commit -m "chore(release): archive ${RELEASE_TAG} and advance dev version [skip ci]"
+            git push origin main
+          fi
+
+      - name: Write Release Summary
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REL_URL: ${{ steps.gh_release.outputs.url }}
+        run: |
+          {
+            echo "### TinyDisk ${TAG} Published"
+            echo ""
+            echo "- **GitHub Release**: [${TAG}](${REL_URL})"
+            echo "- **Artifacts & Checksums**:"
+            while IFS= read -r line; do
+              echo "  - \`${line}\`"
+            done < release-final/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"

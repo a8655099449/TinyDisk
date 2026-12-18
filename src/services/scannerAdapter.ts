@@ -1,17 +1,83 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { DiskNode, ScanProgressPayload, VolumeInfo } from '../types/disk';
 import { buildTreeFromRelativeFiles, RawScannedFile } from '../utils/treemapEngine';
 
+type TauriUnlistenFn = () => void;
+
+interface TauriEvent<T> {
+  event: string;
+  id: number;
+  payload: T;
+}
+
+interface TauriGlobalBridge {
+  core?: {
+    invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen?: <T>(
+      event: string,
+      handler: (event: TauriEvent<T>) => void
+    ) => Promise<TauriUnlistenFn>;
+  };
+}
+
+interface TauriInternalsBridge {
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
 declare global {
   interface Window {
+    __TAURI__?: TauriGlobalBridge;
+    __TAURI_INTERNALS__?: TauriInternalsBridge;
     showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
+  }
+}
+
+function getTauriInvoker():
+  | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>)
+  | null {
+  if (typeof window === 'undefined') return null;
+  if (typeof window.__TAURI__?.core?.invoke === 'function') {
+    return window.__TAURI__.core.invoke;
+  }
+  if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
+    return window.__TAURI_INTERNALS__.invoke;
+  }
+  return null;
+}
+
+async function tauriInvoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>
+): Promise<T> {
+  const invoker = getTauriInvoker();
+  if (!invoker) {
+    throw new Error(`Tauri runtime unavailable for command: ${cmd}`);
+  }
+  return invoker<T>(cmd, args);
+}
+
+async function tauriListen<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): Promise<TauriUnlistenFn> {
+  if (typeof window === 'undefined') return () => {};
+  const listenFn = window.__TAURI__?.event?.listen;
+  if (typeof listenFn !== 'function') {
+    return () => {};
+  }
+  try {
+    return await listenFn<T>(eventName, (event) => {
+      handler(event.payload);
+    });
+  } catch {
+    return () => {};
   }
 }
 
 export function isTauriDesktop(): boolean {
   try {
-    return isTauri();
+    return getTauriInvoker() !== null;
   } catch {
     return false;
   }
@@ -19,12 +85,12 @@ export function isTauriDesktop(): boolean {
 
 export async function listSystemVolumes(): Promise<VolumeInfo[]> {
   if (!isTauriDesktop()) return [];
-  return invoke<VolumeInfo[]>('list_volumes');
+  return tauriInvoke<VolumeInfo[]>('list_volumes');
 }
 
 export async function pickNativeDirectory(): Promise<string | null> {
   if (!isTauriDesktop()) return null;
-  return invoke<string | null>('pick_directory');
+  return tauriInvoke<string | null>('pick_directory');
 }
 
 export async function scanNativeDirectory(
@@ -33,22 +99,22 @@ export async function scanNativeDirectory(
   onSnapshot?: (partialTree: DiskNode) => void,
   skipDevCaches = true
 ): Promise<DiskNode> {
-  let unlistenProgress: UnlistenFn | undefined;
-  let unlistenSnapshot: UnlistenFn | undefined;
+  let unlistenProgress: TauriUnlistenFn | undefined;
+  let unlistenSnapshot: TauriUnlistenFn | undefined;
 
   if (onProgress) {
-    unlistenProgress = await listen<ScanProgressPayload>('scan-progress', (event) => {
-      onProgress(event.payload);
+    unlistenProgress = await tauriListen<ScanProgressPayload>('scan-progress', (payload) => {
+      onProgress(payload);
     });
   }
   if (onSnapshot) {
-    unlistenSnapshot = await listen<DiskNode>('scan-snapshot', (event) => {
-      onSnapshot(event.payload);
+    unlistenSnapshot = await tauriListen<DiskNode>('scan-snapshot', (payload) => {
+      onSnapshot(payload);
     });
   }
 
   try {
-    return await invoke<DiskNode>('scan_directory', {
+    return await tauriInvoke<DiskNode>('scan_directory', {
       targetPath,
       maxTreeDepth: 6,
       skipDevCaches,
@@ -65,7 +131,7 @@ export async function getNativeSubtree(
   maxTreeDepth = 6
 ): Promise<DiskNode | null> {
   if (!isTauriDesktop()) return null;
-  return invoke<DiskNode | null>('get_subtree_at_path', {
+  return tauriInvoke<DiskNode | null>('get_subtree_at_path', {
     rootPath,
     targetPath,
     maxTreeDepth,
@@ -74,17 +140,22 @@ export async function getNativeSubtree(
 
 export async function cancelNativeScan(): Promise<void> {
   if (!isTauriDesktop()) return;
-  await invoke<void>('cancel_scan');
+  await tauriInvoke<void>('cancel_scan');
+}
+
+export async function openNativeItem(targetPath: string): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await tauriInvoke<void>('open_item', { targetPath });
 }
 
 export async function revealInNativeFolder(targetPath: string): Promise<void> {
   if (!isTauriDesktop()) return;
-  await invoke<void>('reveal_in_folder', { targetPath });
+  await tauriInvoke<void>('reveal_in_folder', { targetPath });
 }
 
 export async function moveItemToNativeTrash(targetPath: string): Promise<void> {
   if (!isTauriDesktop()) return;
-  await invoke<void>('move_to_trash', { targetPath });
+  await tauriInvoke<void>('move_to_trash', { targetPath });
 }
 
 export async function scanBrowserDirectoryHandle(

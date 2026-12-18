@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Filter,
   FolderOpen,
+  Info,
   LayoutGrid,
   List,
   Minus,
@@ -16,8 +17,10 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { APP_VERSION } from '../constants/version';
 import { ColorMode, DiskNode, ViewMode, VolumeInfo } from '../types/disk';
 import { formatBytes } from '../utils/filterParser';
+import { TinyDiskLogo } from './TinyDiskLogo';
 
 export interface TargetOption {
   value: string;
@@ -37,6 +40,7 @@ interface AnalyzerToolbarProps {
   viewMode: ViewMode;
   showInspector: boolean;
   isDark: boolean;
+  hasUpdateAvailable?: boolean;
   volumes?: VolumeInfo[];
   onSelectTarget: (val: string) => void;
   onNavigateOverview: () => void;
@@ -51,6 +55,7 @@ interface AnalyzerToolbarProps {
   onChangeViewMode: (mode: ViewMode) => void;
   onToggleInspector: () => void;
   onToggleTheme: () => void;
+  onOpenAbout: () => void;
 }
 
 const QUICK_FILTERS = [
@@ -75,6 +80,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
   viewMode,
   showInspector,
   isDark,
+  hasUpdateAvailable = false,
   volumes,
   onSelectTarget,
   onNavigateOverview,
@@ -89,6 +95,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
   onChangeViewMode,
   onToggleInspector,
   onToggleTheme,
+  onOpenAbout,
 }) => {
   const isOverview = !targetValue || targetValue === 'overview';
   const canGoUp = !isOverview;
@@ -130,19 +137,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
             title="返回全部磁盘"
             className="flex items-center gap-1.5 pr-1 shrink-0 cursor-pointer focus-visible:outline-none"
           >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
-              className="shrink-0"
-            >
-              <rect x="1" y="1" width="8.5" height="9" rx="1.8" className="fill-slate-900 dark:fill-slate-100" />
-              <rect x="10.5" y="1" width="4.5" height="5.5" rx="1.3" className="fill-[#6E6AF6] dark:fill-[#818CF8]" />
-              <rect x="10.5" y="7.5" width="4.5" height="7.5" rx="1.3" className="fill-[#18A999] dark:fill-[#2DD4BF]" />
-              <rect x="1" y="11" width="8.5" height="4" rx="1.3" className="fill-slate-300 dark:fill-slate-600" />
-            </svg>
+            <TinyDiskLogo size={18} />
             <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
               TinyDisk
             </span>
@@ -317,6 +312,22 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
               <Sun className="w-3.5 h-3.5" aria-hidden="true" />
             ) : (
               <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenAbout}
+            aria-label={hasUpdateAvailable ? '关于与检查更新（发现新版本）' : '关于与检查更新'}
+            title={`关于 TinyDisk v${APP_VERSION} / 检查更新`}
+            className="relative inline-flex items-center justify-center w-7 h-7 rounded-md border border-slate-200 dark:border-[#2E3546] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836] transition-colors cursor-pointer"
+          >
+            <Info className="w-3.5 h-3.5" aria-hidden="true" />
+            {hasUpdateAvailable && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1 right-1 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-[#171A22]"
+              />
             )}
           </button>
         </div>

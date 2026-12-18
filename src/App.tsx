@@ -10,6 +10,8 @@ import { TreemapCanvasView } from './components/TreemapCanvasView';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { LargestFilesView } from './components/LargestFilesView';
 import { ScanProgressBar } from './components/ScanProgressBar';
+import { AboutUpdateModal } from './components/AboutUpdateModal';
+import { NodeContextMenu } from './components/NodeContextMenu';
 import { DRIVE_PRESETS } from './data/presetDrives';
 import {
   ColorMode,
@@ -27,17 +29,28 @@ import {
   needsDeeperSubtree,
 } from './utils/scanProgress';
 import {
+  isWebCompatibilityMode,
+  safeLocalStorage,
+  shouldFallbackFromBrowserPickerError,
+} from './utils/safeStorage';
+import { checkGitHubLatestRelease, ReleaseCheckResult } from './utils/updater';
+import {
   cancelNativeScan,
   getNativeSubtree,
   isTauriDesktop,
   listSystemVolumes,
   moveItemToNativeTrash,
+  openNativeItem,
   pickNativeDirectory,
   revealInNativeFolder,
   scanBrowserDirectoryHandle,
   scanBrowserFileList,
   scanNativeDirectory,
 } from './services/scannerAdapter';
+
+const STORAGE_KEY_DARK = 'tinydisk.isDark';
+const STORAGE_KEY_SKIP_CACHES = 'tinydisk.skipDevCaches';
+const STORAGE_KEY_COLOR_MODE = 'tinydisk.colorMode';
 
 export default function App() {
   const isNative = useMemo(() => isTauriDesktop(), []);
@@ -53,7 +66,10 @@ export default function App() {
   const [scannedTreeMap, setScannedTreeMap] = useState<Record<string, DiskNode>>({});
 
   const [isScanning, setIsScanning] = useState(false);
-  const [skipDevCaches, setSkipDevCaches] = useState<boolean>(true);
+  const [skipDevCaches, setSkipDevCaches] = useState<boolean>(() => {
+    const saved = safeLocalStorage.getItem(STORAGE_KEY_SKIP_CACHES);
+    return saved === null ? true : saved === 'true';
+  });
   const [scanProgress, setScanProgress] = useState<ScanProgressPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -61,21 +77,92 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState<string>('');
   const [maxDepth, setMaxDepth] = useState<number>(MAX_VIEWPORT_DEPTH);
-  const [colorMode, setColorMode] = useState<ColorMode>('category');
+  const [colorMode, setColorMode] = useState<ColorMode>(() => {
+    const saved = safeLocalStorage.getItem(STORAGE_KEY_COLOR_MODE);
+    return saved === 'classic' ? 'classic' : 'category';
+  });
   const [viewMode, setViewMode] = useState<ViewMode>('treemap');
   const [showInspector, setShowInspector] = useState<boolean>(true);
-  const [isDark, setIsDark] = useState<boolean>(false);
+  const [isDark, setIsDark] = useState<boolean>(
+    () => safeLocalStorage.getItem(STORAGE_KEY_DARK) === 'true'
+  );
   const [scannedPresetIds, setScannedPresetIds] = useState<Record<string, boolean>>({});
   const [previewScanTree, setPreviewScanTree] = useState<DiskNode | null>(null);
+
+  const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
+  const [updateResult, setUpdateResult] = useState<ReleaseCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    node: DiskNode;
+    allowLocate?: boolean;
+  } | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const userDrilledDuringScanRef = useRef<boolean>(false);
   const activeScanTokenRef = useRef<number>(0);
   const previewTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 2600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
+    safeLocalStorage.setItem(STORAGE_KEY_DARK, String(isDark));
   }, [isDark]);
+
+  useEffect(() => {
+    safeLocalStorage.setItem(STORAGE_KEY_SKIP_CACHES, String(skipDevCaches));
+  }, [skipDevCaches]);
+
+  useEffect(() => {
+    safeLocalStorage.setItem(STORAGE_KEY_COLOR_MODE, colorMode);
+  }, [colorMode]);
+
+  const handleCheckUpdates = useCallback(async (force = false) => {
+    setIsCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await checkGitHubLatestRelease({ force });
+      setUpdateResult(res);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  }, []);
+
+  // Quiet startup background update probe (never blocks UI or surfaces network errors)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void checkGitHubLatestRelease()
+        .then((res) => setUpdateResult(res))
+        .catch(() => {
+          // Ignore silent probe errors when offline or rate-limited
+        });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // Discover real machine disks when running inside Tauri v2 desktop window
   useEffect(() => {
@@ -497,7 +584,7 @@ export default function App() {
       return;
     }
 
-    if (typeof window.showDirectoryPicker === 'function' && window.self === window.top) {
+    if (!isWebCompatibilityMode() && typeof window.showDirectoryPicker === 'function') {
       try {
         const handle = await window.showDirectoryPicker();
         setIsScanning(true);
@@ -518,7 +605,10 @@ export default function App() {
       } catch (err) {
         setIsScanning(false);
         setScanProgress(null);
-        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (!shouldFallbackFromBrowserPickerError(err)) {
+          return;
+        }
+        // Silently fall through to hidden <input type="file" webkitdirectory> on iframe/SecurityError
       }
     }
 
@@ -622,13 +712,67 @@ export default function App() {
     setViewMode('treemap');
   };
 
-  const handleRevealInFolder = async (node: DiskNode) => {
-    try {
-      await revealInNativeFolder(node.path);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const handleOpenContextMenu = useCallback(
+    (e: React.MouseEvent, node: DiskNode, allowLocate = false) => {
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        node,
+        allowLocate,
+      });
+    },
+    []
+  );
+
+  const handleOpenItem = useCallback(
+    async (node: DiskNode) => {
+      if (!isNative) {
+        showToast(
+          `当前为 Web 预览模式，安装 TinyDisk 桌面版后可直接打开「${node.name}」`
+        );
+        return;
+      }
+      try {
+        await openNativeItem(node.path);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [isNative, showToast]
+  );
+
+  const handleRevealInFolder = useCallback(
+    async (node: DiskNode) => {
+      if (!isNative) {
+        showToast(
+          `当前为 Web 预览模式，安装 TinyDisk 桌面版后可在资源管理器中定位「${node.name}」`
+        );
+        return;
+      }
+      try {
+        await revealInNativeFolder(node.path);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [isNative, showToast]
+  );
+
+  const handleCopyPath = useCallback(
+    async (node: DiskNode) => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(node.path);
+          showToast(`已复制路径：${node.path}`);
+          return;
+        }
+      } catch {
+        // Fallback below if clipboard API is restricted
+      }
+      showToast(`路径：${node.path}`);
+    },
+    [showToast]
+  );
 
   const handleMoveToTrash = async (node: DiskNode) => {
     setErrorBanner(null);
@@ -682,6 +826,7 @@ export default function App() {
         viewMode={viewMode}
         showInspector={showInspector}
         isDark={isDark}
+        hasUpdateAvailable={updateResult?.status === 'update-available'}
         volumes={volumes}
         onSelectTarget={handleSelectTarget}
         onNavigateOverview={handleNavigateOverview}
@@ -703,6 +848,7 @@ export default function App() {
         onChangeViewMode={setViewMode}
         onToggleInspector={() => setShowInspector((s) => !s)}
         onToggleTheme={() => setIsDark((d) => !d)}
+        onOpenAbout={() => setShowAboutModal(true)}
       />
 
       {/* Non-Blocking Streaming Scan Progress Strip with Live Progress Bar */}
@@ -758,6 +904,7 @@ export default function App() {
               colorMode={colorMode}
               onSelectNode={(node) => setSelectedNodeId(node.id)}
               onDrillDown={handleDrillDown}
+              onContextMenuNode={(e, node) => handleOpenContextMenu(e, node, false)}
               onResetFilter={() => setFilterQuery('')}
             />
             {showInspector && activeInspectedNode && (
@@ -767,8 +914,10 @@ export default function App() {
                 isNativeTauri={isNative}
                 onDrillDown={handleDrillDown}
                 onSelectNode={(node) => setSelectedNodeId(node.id)}
+                onOpenItem={handleOpenItem}
                 onRevealInFolder={handleRevealInFolder}
                 onMoveToTrash={handleMoveToTrash}
+                onContextMenuNode={(e, node) => handleOpenContextMenu(e, node, false)}
               />
             )}
           </>
@@ -777,8 +926,10 @@ export default function App() {
             viewRoot={viewRoot}
             isNativeTauri={isNative}
             onLocateInTreemap={handleLocateInTreemap}
+            onOpenItem={handleOpenItem}
             onRevealInFolder={handleRevealInFolder}
             onMoveToTrash={handleMoveToTrash}
+            onContextMenuNode={(e, node) => handleOpenContextMenu(e, node, true)}
           />
         )}
       </main>
@@ -811,6 +962,54 @@ export default function App() {
           <div className="shrink-0">单击选中磁盘 · 双击进入磁盘</div>
         )}
       </footer>
+
+      {contextMenu && (
+        <NodeContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          node={contextMenu.node}
+          isNativeTauri={isNative}
+          canDrillDown={
+            contextMenu.node.isDir &&
+            contextMenu.node.path !== viewRoot?.path &&
+            ((contextMenu.node.children?.length ?? 0) > 0 ||
+              Boolean(contextMenu.node.hasMoreChildren) ||
+              contextMenu.node.size > 0)
+          }
+          canDelete={
+            contextMenu.node.path !== viewRoot?.path &&
+            !contextMenu.node.id.startsWith('agg-')
+          }
+          onClose={() => setContextMenu(null)}
+          onDrillDown={handleDrillDown}
+          onOpenItem={(node) => void handleOpenItem(node)}
+          onRevealInFolder={(node) => void handleRevealInFolder(node)}
+          onLocateInTreemap={
+            contextMenu.allowLocate ? handleLocateInTreemap : undefined
+          }
+          onCopyPath={(node) => void handleCopyPath(node)}
+          onMoveToTrash={(node) => void handleMoveToTrash(node)}
+        />
+      )}
+
+      {toastMessage && (
+        <div
+          role="status"
+          data-testid="app-toast"
+          className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 max-w-md px-3.5 py-2 rounded-lg border border-slate-700/60 bg-slate-900/95 dark:bg-slate-100/95 text-white dark:text-slate-900 text-xs font-medium shadow-lg truncate pointer-events-none"
+        >
+          {toastMessage}
+        </div>
+      )}
+
+      <AboutUpdateModal
+        isOpen={showAboutModal}
+        isChecking={isCheckingUpdate}
+        result={updateResult}
+        error={updateError}
+        onClose={() => setShowAboutModal(false)}
+        onCheckUpdate={() => void handleCheckUpdates(true)}
+      />
     </div>
   );
 }

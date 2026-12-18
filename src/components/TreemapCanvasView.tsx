@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Folder } from 'lucide-react';
-import { ColorMode, DiskNode, TreemapRect } from '../types/disk';
+import { ColorMode, DiskNode, FileCategory, TreemapRect } from '../types/disk';
 import { CATEGORY_META } from '../utils/categoryPalette';
 import { formatBytes } from '../utils/filterParser';
 import { computeSquarifiedTreemap } from '../utils/treemapEngine';
+import { FileTypeIcon } from './FileTypeIcon';
 
 interface TreemapCanvasViewProps {
   viewRoot: DiskNode;
@@ -12,6 +13,7 @@ interface TreemapCanvasViewProps {
   colorMode: ColorMode;
   onSelectNode: (node: DiskNode) => void;
   onDrillDown: (node: DiskNode) => void;
+  onContextMenuNode: (e: React.MouseEvent, node: DiskNode) => void;
   onResetFilter?: () => void;
 }
 
@@ -42,19 +44,45 @@ function getDirectoryContainerStyle(depth: number): {
   return depthStyles[(depth - 1) % depthStyles.length];
 }
 
-function getLeafStyle(node: DiskNode, colorMode: ColorMode, isSelected: boolean): string {
+function getCollapsedDirStyle(node: DiskNode, colorMode: ColorMode, isSelected: boolean): string {
   const ring = isSelected
     ? 'ring-2 ring-indigo-600 dark:ring-indigo-400 shadow-xs z-20'
     : '';
   if (colorMode === 'classic') {
-    const base = node.isDir
-      ? 'bg-[#E6EAF4] hover:bg-[#DAE0EE] border-[#C5CEE2] text-[#283552] dark:bg-[#252B3D] dark:hover:bg-[#2D344A] dark:border-[#37415C] dark:text-[#DCE4F5]'
-      : 'bg-[#DFECFF] hover:bg-[#CFE2FF] border-[#B8D2FA] text-[#193B7A] dark:bg-[#1C3152] dark:hover:bg-[#223B63] dark:border-[#2E4D7D] dark:text-[#DBEAFE]';
-    return `${base} ${ring}`;
+    return `bg-[#E6EAF4] hover:bg-[#DAE0EE] border-[#C5CEE2] text-[#283552] dark:bg-[#252B3D] dark:hover:bg-[#2D344A] dark:border-[#37415C] dark:text-[#DCE4F5] ${ring}`;
   }
-
   const meta = CATEGORY_META[node.category] ?? CATEGORY_META.other;
   return `${meta.tileClass} ${ring}`;
+}
+
+const FILE_STATIC_SURFACE: Record<FileCategory, string> = {
+  media:
+    'bg-[#EFF2FF] border-[#C7D2FE] text-[#272D6B] dark:bg-[#1D223A] dark:border-[#343C66] dark:text-[#E0E7FF]',
+  archive:
+    'bg-[#FFF8EB] border-[#FDE0A6] text-[#6B3B0A] dark:bg-[#2D2316] dark:border-[#574122] dark:text-[#FEF3C7]',
+  code:
+    'bg-[#ECFAFC] border-[#A5E5EE] text-[#114B59] dark:bg-[#152A30] dark:border-[#244E59] dark:text-[#CCFBF1]',
+  system:
+    'bg-[#F3F5F8] border-[#CBD5E1] text-[#334155] dark:bg-[#1F2430] dark:border-[#353E52] dark:text-[#E2E8F0]',
+  document:
+    'bg-[#EFF6FF] border-[#BFDBFE] text-[#1E3A8A] dark:bg-[#18263C] dark:border-[#2A426B] dark:text-[#DBEAFE]',
+  other:
+    'bg-[#F8FAFC] border-[#D8E0EA] text-[#334155] dark:bg-[#1E232E] dark:border-[#323A4C] dark:text-[#E2E8F0]',
+};
+
+/**
+ * Non-drillable leaf file tile surface (no clickable-button hover darkening so users
+ * clearly see this is a terminal file rather than a folder they can click deeper into).
+ */
+function getLeafFileStyle(node: DiskNode, colorMode: ColorMode, isSelected: boolean): string {
+  const ring = isSelected
+    ? 'ring-2 ring-indigo-600 dark:ring-indigo-400 shadow-xs z-20'
+    : '';
+  if (colorMode === 'classic') {
+    return `bg-[#EAF3FF] border-[#BDD6FA] text-[#193B7A] dark:bg-[#1A2D4A] dark:border-[#2C4B78] dark:text-[#DBEAFE] ${ring}`;
+  }
+  const base = FILE_STATIC_SURFACE[node.category] ?? FILE_STATIC_SURFACE.other;
+  return `${base} ${ring}`;
 }
 
 export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
@@ -64,6 +92,7 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
   colorMode,
   onSelectNode,
   onDrillDown,
+  onContextMenuNode,
   onResetFilter,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -93,6 +122,13 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
     });
   }, [viewRoot, size.w, size.h, maxDepth]);
 
+  const handleContextMenu = (e: React.MouseEvent, node: DiskNode) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onSelectNode(node);
+    onContextMenuNode(e, node);
+  };
+
   const renderRectTree = (items: TreemapRect[]): React.ReactNode => {
     return items.map((r) => {
       const isSelected = selectedNodeId === r.node.id;
@@ -120,6 +156,8 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                 e.stopPropagation();
                 onDrillDown(r.node);
               }}
+              onContextMenu={(e) => handleContextMenu(e, r.node)}
+              data-node-kind="dir"
               className={`absolute border overflow-hidden ${containerStyle.frame}`}
             >
               <div
@@ -136,14 +174,15 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                     e.stopPropagation();
                     onDrillDown(r.node);
                   }}
-                  title={`${r.node.path} (${formatBytes(r.node.size)}) — 双击下钻`}
+                  onContextMenu={(e) => handleContextMenu(e, r.node)}
+                  title={`${r.node.path} (${formatBytes(r.node.size)}) — 双击下钻 · 右键打开`}
                   aria-label={`${r.node.name}，大小 ${formatBytes(r.node.size)}`}
                   className="flex-1 min-w-0 px-2 flex items-center justify-between gap-1.5 text-left hover:bg-slate-200/60 dark:hover:bg-white/[0.06] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
                 >
                   <span className="flex items-center gap-1.5 min-w-0">
                     {width > 72 && (
                       <Folder
-                        className="w-3 h-3 shrink-0 text-slate-400 dark:text-slate-400"
+                        className="w-3 h-3 shrink-0 text-amber-500/90 dark:text-amber-400/90"
                         aria-hidden="true"
                       />
                     )}
@@ -164,6 +203,7 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                       e.stopPropagation();
                       onDrillDown(r.node);
                     }}
+                    onContextMenu={(e) => handleContextMenu(e, r.node)}
                     aria-label={`进入 ${r.node.name}`}
                     title={`进入 ${r.node.name}，继续向下透视 ${maxDepth} 层`}
                     className="px-1.5 flex items-center justify-center text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-white/[0.08] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
@@ -200,7 +240,9 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
           <div
             key={r.node.id}
             style={{ left, top, width, height }}
-            className={`group absolute border rounded-[4px] overflow-hidden transition-colors ${getLeafStyle(
+            onContextMenu={(e) => handleContextMenu(e, r.node)}
+            data-node-kind="dir"
+            className={`group absolute border rounded-[4px] overflow-hidden transition-colors ${getCollapsedDirStyle(
               r.node,
               colorMode,
               isSelected
@@ -216,14 +258,15 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                 e.stopPropagation();
                 onDrillDown(r.node);
               }}
-              title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%) — 双击进入，继续透视下 ${maxDepth} 层`}
+              onContextMenu={(e) => handleContextMenu(e, r.node)}
+              title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%) — 双击进入，右键打开`}
               aria-label={`${r.node.name}，文件夹，大小 ${formatBytes(r.node.size)}，双击进入继续透视`}
               className="w-full h-full px-2 py-1.5 flex flex-col justify-between text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             >
               {showTitle && (
                 <div className={`w-full min-w-0 ${showDirDrillButton ? 'pr-5' : ''}`}>
                   <div className="flex items-center gap-1 min-w-0">
-                    <Folder className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                    <Folder className="w-3 h-3 shrink-0 opacity-80" aria-hidden="true" />
                     <span className="text-[11px] font-semibold leading-snug truncate">
                       {r.node.name}
                     </span>
@@ -250,6 +293,7 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
                   e.stopPropagation();
                   onDrillDown(r.node);
                 }}
+                onContextMenu={(e) => handleContextMenu(e, r.node)}
                 aria-label={`进入 ${r.node.name}`}
                 title={`进入 ${r.node.name}，继续向下透视 ${maxDepth} 层`}
                 className="absolute top-1 right-1 w-5 h-5 rounded flex items-center justify-center bg-black/[0.06] hover:bg-black/[0.14] dark:bg-white/[0.1] dark:hover:bg-white/[0.2] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
@@ -261,43 +305,119 @@ export const TreemapCanvasView: React.FC<TreemapCanvasViewProps> = ({
         );
       }
 
+      // Leaf File Tile (Non-directory): display rich multi-color file SVG directly,
+      // with cursor-default and non-drillable visual affordance (right-click to open/reveal).
+      const isSpaciousFile = width >= 116 && height >= 108;
+      const isMediumFile = !isSpaciousFile && width >= 68 && height >= 42;
+      const isCompactFile = !isSpaciousFile && !isMediumFile && width >= 44 && height >= 20;
+      const isIconOnlyFile = !isSpaciousFile && !isMediumFile && !isCompactFile && width >= 18 && height >= 18;
+      const heroIconSize =
+        width >= 360 && height >= 260
+          ? 68
+          : width >= 220 && height >= 165
+            ? 50
+            : width >= 150 && height >= 128
+              ? 40
+              : 32;
+
       return (
-        <button
+        <div
           key={r.node.id}
-          type="button"
+          role="group"
+          tabIndex={0}
+          data-node-kind="file"
+          data-file-name={r.node.name}
           onClick={(e) => {
             e.stopPropagation();
             onSelectNode(r.node);
           }}
-          title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%)`}
-          aria-label={`${r.node.name}，大小 ${formatBytes(r.node.size)}`}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelectNode(r.node);
+            }
+          }}
+          onContextMenu={(e) => handleContextMenu(e, r.node)}
+          title={`${r.node.path} · ${formatBytes(r.node.size)} (${r.percentOfView.toFixed(1)}%) — 右键打开文件或所在目录`}
+          aria-label={`${r.node.name}，文件，大小 ${formatBytes(r.node.size)}`}
           style={{ left, top, width, height }}
-          className={`absolute border rounded-[4px] px-2 py-1.5 flex flex-col justify-between text-left overflow-hidden transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${getLeafStyle(
+          className={`absolute border rounded-[4px] overflow-hidden cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${getLeafFileStyle(
             r.node,
             colorMode,
             isSelected
           )}`}
         >
-          {showTitle && (
-            <div className="w-full min-w-0">
-              <div className="flex items-center gap-1 min-w-0">
-                <span className="text-[11px] font-semibold leading-snug truncate">
-                  {r.node.name}
-                </span>
+          {isSpaciousFile ? (
+            <div className="w-full h-full px-2.5 py-1.5 flex flex-col items-center justify-between text-center">
+              <div className="w-full flex items-center justify-between gap-1 text-[10px] font-mono tabular-nums opacity-65 shrink-0">
+                <span className="truncate uppercase">{r.node.extension || 'FILE'}</span>
+                <span className="shrink-0">{r.percentOfView.toFixed(1)}%</span>
               </div>
-              {showSize && (
-                <div className="text-[10px] font-mono tabular-nums opacity-75 truncate mt-0.5">
+
+              <div className="flex flex-col items-center justify-center min-w-0 max-w-full my-auto">
+                <FileTypeIcon
+                  extension={r.node.extension}
+                  category={r.node.category}
+                  fileName={r.node.name}
+                  size={heroIconSize}
+                  className="shrink-0 drop-shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                />
+                <div className="mt-1 text-[11px] font-semibold leading-snug truncate max-w-full px-1">
+                  {r.node.name}
+                </div>
+                <div className="text-[10px] font-mono tabular-nums opacity-75 truncate">
                   {formatBytes(r.node.size)}
+                </div>
+              </div>
+
+              {height >= 142 && (
+                <div className="text-[10px] opacity-55 truncate max-w-full shrink-0">
+                  右键打开文件 / 目录
                 </div>
               )}
             </div>
-          )}
-          {showPercent && (
-            <div className="self-end text-[10px] font-mono tabular-nums opacity-65">
-              {r.percentOfView.toFixed(1)}%
+          ) : isMediumFile ? (
+            <div className="w-full h-full px-2 py-1.5 flex items-center gap-2 min-w-0">
+              <FileTypeIcon
+                extension={r.node.extension}
+                category={r.node.category}
+                fileName={r.node.name}
+                size={height >= 64 ? 28 : 22}
+                className="shrink-0"
+              />
+              <div className="min-w-0 flex-1 text-left">
+                <div className="text-[11px] font-semibold leading-snug truncate">
+                  {r.node.name}
+                </div>
+                <div className="text-[10px] font-mono tabular-nums opacity-75 truncate">
+                  {formatBytes(r.node.size)}
+                  {width >= 120 ? ` · ${r.percentOfView.toFixed(1)}%` : ''}
+                </div>
+              </div>
             </div>
-          )}
-        </button>
+          ) : isCompactFile ? (
+            <div className="w-full h-full px-1.5 flex items-center gap-1 min-w-0">
+              <FileTypeIcon
+                extension={r.node.extension}
+                category={r.node.category}
+                fileName={r.node.name}
+                size={15}
+                className="shrink-0"
+              />
+              <span className="text-[10px] font-semibold truncate">{r.node.name}</span>
+            </div>
+          ) : isIconOnlyFile ? (
+            <div className="w-full h-full flex items-center justify-center">
+              <FileTypeIcon
+                extension={r.node.extension}
+                category={r.node.category}
+                fileName={r.node.name}
+                size={Math.min(18, Math.max(12, Math.min(width, height) - 4))}
+                className="shrink-0"
+              />
+            </div>
+          ) : null}
+        </div>
       );
     });
   };

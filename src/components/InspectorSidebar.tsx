@@ -1,19 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Archive,
   ArrowDownRight,
-  Code2,
-  Cpu,
-  File,
-  FileText,
-  Film,
+  ExternalLink,
   Folder,
+  FolderOpen,
   FolderSearch,
   Trash2,
 } from 'lucide-react';
-import { DiskNode, FileCategory } from '../types/disk';
+import { DiskNode } from '../types/disk';
 import { CATEGORY_META, computeCategoryBreakdown } from '../utils/categoryPalette';
 import { formatBytes } from '../utils/filterParser';
+import { FileTypeIcon } from './FileTypeIcon';
 
 interface InspectorSidebarProps {
   activeNode: DiskNode;
@@ -21,23 +18,10 @@ interface InspectorSidebarProps {
   isNativeTauri: boolean;
   onDrillDown: (node: DiskNode) => void;
   onSelectNode: (node: DiskNode) => void;
+  onOpenItem: (node: DiskNode) => void;
   onRevealInFolder: (node: DiskNode) => void;
   onMoveToTrash: (node: DiskNode) => void;
-}
-
-function renderCategoryIcon(node: DiskNode) {
-  if (node.isDir) {
-    return <Folder className="w-4 h-4" aria-hidden="true" />;
-  }
-  const map: Record<FileCategory, React.ReactNode> = {
-    media: <Film className="w-4 h-4" aria-hidden="true" />,
-    archive: <Archive className="w-4 h-4" aria-hidden="true" />,
-    code: <Code2 className="w-4 h-4" aria-hidden="true" />,
-    system: <Cpu className="w-4 h-4" aria-hidden="true" />,
-    document: <FileText className="w-4 h-4" aria-hidden="true" />,
-    other: <File className="w-4 h-4" aria-hidden="true" />,
-  };
-  return map[node.category] ?? <File className="w-4 h-4" aria-hidden="true" />;
+  onContextMenuNode: (e: React.MouseEvent, node: DiskNode) => void;
 }
 
 export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
@@ -46,8 +30,10 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   isNativeTauri,
   onDrillDown,
   onSelectNode,
+  onOpenItem,
   onRevealInFolder,
   onMoveToTrash,
+  onContextMenuNode,
 }) => {
   const [confirmingTrash, setConfirmingTrash] = useState(false);
 
@@ -75,10 +61,6 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   const subItems =
     (activeNode.isDir ? activeNode.children : viewRoot.children)?.slice(0, 14) ?? [];
 
-  const iconBoxStyle = activeNode.isDir
-    ? 'bg-slate-100 text-slate-700 border-slate-200/90 dark:bg-[#232836] dark:text-slate-200 dark:border-[#323A4E]'
-    : (CATEGORY_META[activeNode.category] ?? CATEGORY_META.other).iconBoxClass;
-
   const metaLine = activeNode.isDir
     ? `文件夹 · ${activeNode.fileCount.toLocaleString()} 个文件`
     : `${activeNode.extension ? activeNode.extension.toUpperCase() + ' · ' : ''}${
@@ -93,11 +75,20 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
       {/* Section 1: Selected Node Identity, Capacity & Actions */}
       <div className="p-4 border-b border-slate-200/80 dark:border-[#242936]">
         <div className="flex items-start gap-3">
-          <div
-            className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${iconBoxStyle}`}
-          >
-            {renderCategoryIcon(activeNode)}
-          </div>
+          {activeNode.isDir ? (
+            <div className="w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 bg-amber-50/80 text-amber-600 border-amber-200/80 dark:bg-amber-500/10 dark:text-amber-400 dark:border-amber-500/25">
+              <Folder className="w-4.5 h-4.5" aria-hidden="true" />
+            </div>
+          ) : (
+            <div className="w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 bg-slate-50/80 border-slate-200/80 dark:bg-[#1D2230] dark:border-[#2D3548]">
+              <FileTypeIcon
+                extension={activeNode.extension}
+                category={activeNode.category}
+                fileName={activeNode.name}
+                size={26}
+              />
+            </div>
+          )}
           <div className="min-w-0 flex-1">
             <h2
               className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate leading-snug"
@@ -142,32 +133,43 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
         </div>
 
         {/* Action Buttons */}
-        {(canDrillDown || isNativeTauri || canDelete) && (
+        {(!isAggregatedCluster || canDrillDown || canDelete) && (
           <div className="mt-3.5 space-y-1.5">
-            {(canDrillDown || isNativeTauri) && (
-              <div className="flex items-center gap-1.5">
-                {canDrillDown && (
-                  <button
-                    type="button"
-                    onClick={() => onDrillDown(activeNode)}
-                    title="进入此文件夹并继续向下透视 5 层"
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-7 px-3 text-xs font-semibold rounded-md bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-white dark:text-slate-900 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <ArrowDownRight className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>进入文件夹</span>
-                  </button>
-                )}
+            {canDrillDown && (
+              <button
+                type="button"
+                onClick={() => onDrillDown(activeNode)}
+                title="进入此文件夹并继续向下透视 5 层"
+                className="w-full inline-flex items-center justify-center gap-1.5 h-7 px-3 text-xs font-semibold rounded-md bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-white dark:text-slate-900 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ArrowDownRight className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>进入文件夹</span>
+              </button>
+            )}
 
-                {isNativeTauri && (
-                  <button
-                    type="button"
-                    onClick={() => onRevealInFolder(activeNode)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#2E3446] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#252A38] transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <FolderSearch className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>打开位置</span>
-                  </button>
-                )}
+            {!isAggregatedCluster && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onOpenItem(activeNode)}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#2E3446] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#252A38] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {activeNode.isDir ? (
+                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>{activeNode.isDir ? '打开文件夹' : '打开文件'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onRevealInFolder(activeNode)}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#2E3446] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#252A38] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <FolderSearch className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>打开目录</span>
+                </button>
               </div>
             )}
 
@@ -258,7 +260,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
           <span className="font-semibold text-slate-700 dark:text-slate-300">
             {activeNode.isDir ? '子项体积排行' : '同级体积排行'}
           </span>
-          <span className="text-slate-400 dark:text-slate-500">双击文件夹下钻</span>
+          <span className="text-slate-400 dark:text-slate-500">双击下钻 · 右键打开</span>
         </div>
 
         <div className="space-y-0.5">
@@ -277,6 +279,11 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 onDoubleClick={() => {
                   if (item.isDir) onDrillDown(item);
                 }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onSelectNode(item);
+                  onContextMenuNode(e, item);
+                }}
                 className={`w-full text-left rounded-md px-2 py-1.5 transition-colors cursor-pointer ${
                   isSelected
                     ? 'bg-slate-100 dark:bg-[#242A38]'
@@ -287,13 +294,15 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                   <span className="flex items-center gap-1.5 min-w-0 font-medium text-slate-800 dark:text-slate-200">
                     {item.isDir ? (
                       <Folder
-                        className="w-3.5 h-3.5 shrink-0 text-slate-400 dark:text-slate-400"
+                        className="w-3.5 h-3.5 shrink-0 text-amber-500/90 dark:text-amber-400/90"
                         aria-hidden="true"
                       />
                     ) : (
-                      <span
-                        className={`w-2 h-2 rounded-[2px] shrink-0 ${catMeta.swatchClass}`}
-                        aria-hidden="true"
+                      <FileTypeIcon
+                        extension={item.extension}
+                        category={item.category}
+                        fileName={item.name}
+                        size={16}
                       />
                     )}
                     <span className="truncate">{item.name}</span>

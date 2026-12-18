@@ -986,6 +986,76 @@ async fn scan_directory(
 }
 
 #[tauri::command]
+fn open_item(target_path: String) -> Result<(), String> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空，无法打开".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let clean = trimmed
+            .strip_prefix(r"\\?\")
+            .unwrap_or(trimmed)
+            .replace('/', "\\");
+        let verb: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = std::ffi::OsStr::new(&clean)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if code <= 32 {
+            return Err(format!("系统无法打开该路径 (错误码 {})", code));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
 fn reveal_in_folder(target_path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -1037,6 +1107,7 @@ fn main() {
             cancel_scan,
             scan_directory,
             get_subtree_at_path,
+            open_item,
             reveal_in_folder,
             move_to_trash
         ])
