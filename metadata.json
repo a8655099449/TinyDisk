@@ -1,0 +1,6 @@
+{
+  "name": "SpaceSniffer Cross-Platform Studio",
+  "description": "Ultra-lightweight (<2MB) Windows & macOS disk space treemap analyzer inspired by SpaceSniffer, powered by Squarified Treemaps, live local folder scanning, and downloadable Tauri v2 Rust native source.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
