@@ -14,6 +14,10 @@ use std::path::PathBuf;
 
 /// Fast bounded byte measurement for a leftover file or directory.
 fn measure_path_size(path: &Path) -> u64 {
+    measure_path_size_bounded(path, 40_000)
+}
+
+pub(crate) fn measure_path_size_bounded(path: &Path, max_files: usize) -> u64 {
     if path.is_file() {
         return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     }
@@ -33,12 +37,121 @@ fn measure_path_size(path: &Path) -> u64 {
             if let Ok(meta) = entry.metadata() {
                 total = total.saturating_add(meta.len());
             }
-            if visited >= 40_000 {
+            if visited >= max_files {
                 break;
             }
         }
     }
     total
+}
+
+/// Fast, strictly bounded estimation of an app's exact-matched cache/data directory size (bytes)
+/// and the latest modification timestamp (Unix ms) across its user cache/config directories.
+#[allow(dead_code)]
+pub(crate) fn estimate_app_cache_and_usage(
+    name: &str,
+    install_location: &str,
+    bundle_id: &str,
+) -> (u64, Option<u64>) {
+    use std::time::UNIX_EPOCH;
+
+    let mut exact_keys: HashSet<String> = HashSet::new();
+    let clean_name = name.trim().to_ascii_lowercase();
+    if clean_name.chars().count() >= 4 {
+        exact_keys.insert(clean_name.clone());
+        let no_ver: String = clean_name
+            .split_whitespace()
+            .take_while(|w| !w.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if no_ver.chars().count() >= 4 {
+            exact_keys.insert(no_ver);
+        }
+    }
+    if !install_location.trim().is_empty() {
+        if let Some(base) = Path::new(install_location)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            let b = base.trim().to_ascii_lowercase();
+            if b.chars().count() >= 4 {
+                exact_keys.insert(b);
+            }
+        }
+    }
+    let bid_lower = bundle_id.trim().to_ascii_lowercase();
+    if bid_lower.chars().count() >= 4 {
+        exact_keys.insert(bid_lower.clone());
+    }
+    if exact_keys.is_empty() {
+        return (0, None);
+    }
+
+    let mut candidate_dirs: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        for env_var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_var) {
+                let base = std::path::PathBuf::from(root);
+                if let Ok(entries) = std::fs::read_dir(&base) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_symlink() || !p.is_dir() {
+                            continue;
+                        }
+                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                            let fl = fname.trim().to_ascii_lowercase();
+                            if exact_keys.contains(&fl) {
+                                candidate_dirs.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let lib = std::path::PathBuf::from(home).join("Library");
+            for sub in ["Caches", "Application Support", "Containers", "Logs"] {
+                let base = lib.join(sub);
+                if let Ok(entries) = std::fs::read_dir(&base) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_symlink() {
+                            continue;
+                        }
+                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                            let fl = fname.trim().to_ascii_lowercase();
+                            if exact_keys.contains(&fl)
+                                || (!bid_lower.is_empty() && fl.starts_with(&format!("{}.", bid_lower)))
+                            {
+                                candidate_dirs.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cache_bytes: u64 = 0;
+    let mut latest_ms: Option<u64> = None;
+
+    for dir in candidate_dirs {
+        cache_bytes = cache_bytes.saturating_add(measure_path_size_bounded(&dir, 4_000));
+        if let Ok(meta) = std::fs::metadata(&dir) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                    let ms = dur.as_millis() as u64;
+                    latest_ms = Some(latest_ms.map_or(ms, |prev| prev.max(ms)));
+                }
+            }
+        }
+    }
+
+    (cache_bytes, latest_ms)
 }
 
 #[allow(dead_code)]

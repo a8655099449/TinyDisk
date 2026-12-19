@@ -1,3 +1,4 @@
+use super::leftovers::{estimate_app_cache_and_usage, measure_path_size_bounded};
 use super::safety::{
     evaluate_protected_app, normalize_lexical_path, parse_uninstall_command,
     validate_deletable_fs_path, validate_deletable_registry_path,
@@ -36,6 +37,194 @@ fn read_reg_string(key: &RegKey, name: &str) -> String {
 
 fn read_reg_u32(key: &RegKey, name: &str) -> Option<u32> {
     key.get_value::<u32, _>(name).ok()
+}
+
+fn resolve_icon_source_path(display_icon: &str, install_location: &str) -> String {
+    let icon_candidate = display_icon
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    if !icon_candidate.is_empty() && Path::new(icon_candidate).is_file() {
+        return icon_candidate.to_string();
+    }
+    if !install_location.trim().is_empty() {
+        if let Ok(entries) = std::fs::read_dir(install_location) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if ext.eq_ignore_ascii_case("exe") {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !fname.contains("unins") && !fname.contains("setup") {
+                                return p.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn system_time_to_ms(t: SystemTime) -> Option<u64> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+fn estimate_exe_last_used_ms(icon_source: &str, install_location: &str) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let mut consider = |t: SystemTime| {
+        if let Some(ms) = system_time_to_ms(t) {
+            best = Some(best.map_or(ms, |prev| prev.max(ms)));
+        }
+    };
+
+    if !icon_source.is_empty() {
+        let p = Path::new(icon_source);
+        if let Ok(meta) = std::fs::metadata(p) {
+            if let Ok(atime) = meta.accessed() {
+                consider(atime);
+            }
+        }
+        // Check Windows Prefetch (if accessible) for real last launch timestamp
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            let prefix = format!("{}-", stem.to_ascii_uppercase());
+            if let Ok(entries) = std::fs::read_dir(r"C:\Windows\Prefetch") {
+                for entry in entries.flatten() {
+                    if let Some(fname) = entry.file_name().to_str() {
+                        let up = fname.to_ascii_uppercase();
+                        if up.starts_with(&prefix) && up.ends_with(".PF") {
+                            if let Ok(meta) = entry.metadata() {
+                                if let Ok(mtime) = meta.modified() {
+                                    consider(mtime);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best.is_none() && !install_location.is_empty() {
+        if let Ok(meta) = std::fs::metadata(install_location) {
+            if let Ok(atime) = meta.accessed() {
+                consider(atime);
+            }
+        }
+    }
+    best
+}
+
+fn extract_windows_icons_batch(targets: &[(String, String)]) -> HashMap<String, String> {
+    let mut out_map: HashMap<String, String> = HashMap::new();
+    if targets.is_empty() {
+        return out_map;
+    }
+
+    #[derive(Serialize)]
+    struct IconReq<'a> {
+        id: &'a str,
+        path: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct IconResp {
+        id: String,
+        data: String,
+    }
+
+    let reqs: Vec<IconReq<'_>> = targets
+        .iter()
+        .take(120)
+        .filter(|(_, p)| !p.is_empty())
+        .map(|(id, p)| IconReq { id, path: p })
+        .collect();
+    if reqs.is_empty() {
+        return out_map;
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+    let in_path = temp_dir.join(format!("tinydisk-icons-in-{}-{}.json", pid, ts));
+    let out_path = temp_dir.join(format!("tinydisk-icons-out-{}-{}.json", pid, ts));
+
+    let Ok(json_str) = serde_json::to_string(&reqs) else {
+        return out_map;
+    };
+    if std::fs::write(&in_path, json_str).is_err() {
+        return out_map;
+    }
+
+    let ps = format!(
+        r#"
+Add-Type -AssemblyName System.Drawing
+$items = Get-Content -LiteralPath '{}' -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($items -isnot [System.Array]) {{ $items = @($items) }}
+$res = @()
+foreach ($it in $items) {{
+  try {{
+    if (Test-Path -LiteralPath $it.path) {{
+      $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($it.path)
+      if ($null -ne $ico) {{
+        $bmp = New-Object System.Drawing.Bitmap(32, 32)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.DrawIcon($ico, (New-Object System.Drawing.Rectangle(0, 0, 32, 32)))
+        $g.Dispose()
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $b64 = [Convert]::ToBase64String($ms.ToArray())
+        $ms.Dispose()
+        $bmp.Dispose()
+        $ico.Dispose()
+        $res += [PSCustomObject]@{{ id = $it.id; data = ('data:image/png;base64,' + $b64) }}
+      }}
+    }}
+  }} catch {{}}
+}}
+$res | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath '{}' -Encoding UTF8
+"#,
+        in_path.to_string_lossy().replace('\'', "''"),
+        out_path.to_string_lossy().replace('\'', "''"),
+    );
+
+    let _ = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .status();
+
+    let _ = std::fs::remove_file(&in_path);
+    if let Ok(raw) = std::fs::read_to_string(&out_path) {
+        let _ = std::fs::remove_file(&out_path);
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        let parsed: Vec<IconResp> = if trimmed.starts_with('[') {
+            serde_json::from_str(trimmed).unwrap_or_default()
+        } else if trimmed.starts_with('{') {
+            serde_json::from_str::<IconResp>(trimmed)
+                .map(|v| vec![v])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for entry in parsed {
+            if !entry.data.is_empty() {
+                out_map.insert(entry.id, entry.data);
+            }
+        }
+    } else {
+        let _ = std::fs::remove_file(&out_path);
+    }
+    out_map
 }
 
 fn infer_install_location(raw_location: &str, display_icon: &str, uninstall_cmd: &str) -> String {
@@ -98,7 +287,7 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
         ),
     ];
 
-    let mut dedup: HashMap<String, InstalledApp> = HashMap::new();
+    let mut dedup: HashMap<String, (InstalledApp, String)> = HashMap::new();
 
     for (root_hkey, subkey_path, hive_prefix, hive_label, flags) in sources {
         let root = RegKey::predef(root_hkey);
@@ -131,7 +320,6 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
             let version = read_reg_string(&app_key, "DisplayVersion");
             let install_date = format_install_date(&read_reg_string(&app_key, "InstallDate"));
             let est_kb = read_reg_u32(&app_key, "EstimatedSize").unwrap_or(0) as u64;
-            let estimated_size_bytes = est_kb.saturating_mul(1024);
             let uninstall_command = read_reg_string(&app_key, "UninstallString");
             let quiet_uninstall_command = read_reg_string(&app_key, "QuietUninstallString");
             let display_icon = read_reg_string(&app_key, "DisplayIcon");
@@ -139,7 +327,27 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
             let install_location =
                 infer_install_location(&raw_location, &display_icon, &uninstall_command);
 
-            let (is_protected, protect_reason) = evaluate_protected_app(
+            let mut app_size_bytes = est_kb.saturating_mul(1024);
+            if app_size_bytes == 0
+                && !install_location.is_empty()
+                && validate_deletable_fs_path(Path::new(&install_location)).is_ok()
+            {
+                app_size_bytes = measure_path_size_bounded(Path::new(&install_location), 3_000);
+            }
+
+            let (cache_size_bytes, cache_last_used_ms) =
+                estimate_app_cache_and_usage(&display_name, &install_location, "");
+            let icon_source = resolve_icon_source_path(&display_icon, &install_location);
+            let exe_last_used_ms = estimate_exe_last_used_ms(&icon_source, &install_location);
+            let last_used_at = match (cache_last_used_ms, exe_last_used_ms) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let estimated_size_bytes = app_size_bytes.saturating_add(cache_size_bytes);
+
+            let (is_protected, app_category, protect_reason) = evaluate_protected_app(
                 &display_name,
                 &publisher,
                 &install_location,
@@ -165,6 +373,11 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
                 version,
                 install_date,
                 estimated_size_bytes,
+                app_size_bytes,
+                cache_size_bytes,
+                last_used_at,
+                icon_data_url: String::new(),
+                app_category: app_category.to_string(),
                 install_location,
                 uninstall_command,
                 quiet_uninstall_command,
@@ -178,7 +391,7 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
 
             match dedup.entry(dedup_key) {
                 std::collections::hash_map::Entry::Occupied(mut occ) => {
-                    let existing = occ.get_mut();
+                    let (existing, existing_icon) = occ.get_mut();
                     let candidate_score =
                         (candidate.estimated_size_bytes > existing.estimated_size_bytes) as u8
                             + (!candidate.install_location.is_empty()
@@ -188,21 +401,44 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
                                 && existing.uninstall_command.is_empty())
                                 as u8;
                     if candidate_score > 0 {
-                        let keep_size = existing
-                            .estimated_size_bytes
-                            .max(candidate.estimated_size_bytes);
+                        let keep_app = existing.app_size_bytes.max(candidate.app_size_bytes);
+                        let keep_cache = existing.cache_size_bytes.max(candidate.cache_size_bytes);
                         *existing = candidate;
-                        existing.estimated_size_bytes = keep_size;
+                        existing.app_size_bytes = keep_app;
+                        existing.cache_size_bytes = keep_cache;
+                        existing.estimated_size_bytes = keep_app.saturating_add(keep_cache);
+                        if !icon_source.is_empty() {
+                            *existing_icon = icon_source;
+                        }
+                    } else if existing_icon.is_empty() && !icon_source.is_empty() {
+                        *existing_icon = icon_source;
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(vac) => {
-                    vac.insert(candidate);
+                    vac.insert((candidate, icon_source));
                 }
             }
         }
     }
 
-    let mut apps: Vec<InstalledApp> = dedup.into_values().collect();
+    let entries: Vec<(InstalledApp, String)> = dedup.into_values().collect();
+    let icon_reqs: Vec<(String, String)> = entries
+        .iter()
+        .filter(|(_, src)| !src.is_empty())
+        .map(|(app, src)| (app.id.clone(), src.clone()))
+        .collect();
+    let mut icon_map = extract_windows_icons_batch(&icon_reqs);
+
+    let mut apps: Vec<InstalledApp> = entries
+        .into_iter()
+        .map(|(mut app, _)| {
+            if let Some(data_url) = icon_map.remove(&app.id) {
+                app.icon_data_url = data_url;
+            }
+            app
+        })
+        .collect();
+
     apps.sort_unstable_by(|a, b| {
         b.estimated_size_bytes
             .cmp(&a.estimated_size_bytes)
@@ -212,6 +448,12 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
 }
 
 pub fn run_standard_uninstall_impl(app: &InstalledApp) -> Result<UninstallExecutionResult, String> {
+    if app.is_protected {
+        return Err(format!(
+            "安全保护：禁止卸载受保护的系统应用或核心组件 ({})",
+            app.protect_reason
+        ));
+    }
     if app.uninstall_command.trim().is_empty() {
         return Ok(UninstallExecutionResult {
             launched: false,

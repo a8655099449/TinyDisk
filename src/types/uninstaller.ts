@@ -1,5 +1,7 @@
 export type RegistryHive = 'HKLM64' | 'HKLM32' | 'HKCU' | 'macOS';
 
+export type AppCategory = 'user' | 'system_app' | 'system_core';
+
 export interface InstalledApp {
   id: string;
   name: string;
@@ -7,6 +9,11 @@ export interface InstalledApp {
   version: string;
   installDate: string;
   estimatedSizeBytes: number;
+  appSizeBytes: number;
+  cacheSizeBytes: number;
+  lastUsedAt: number | null;
+  iconDataUrl: string;
+  appCategory: AppCategory;
   installLocation: string;
   uninstallCommand: string;
   quietUninstallCommand: string;
@@ -58,7 +65,7 @@ export interface CleanupExecutionResult {
   freedBytes: number;
 }
 
-export type AppSortField = 'size' | 'name' | 'installDate';
+export type AppSortField = 'size' | 'cacheSize' | 'lastUsed' | 'name' | 'installDate';
 
 export type LeftoverGroupKey = 'disk' | 'registry' | 'startup';
 

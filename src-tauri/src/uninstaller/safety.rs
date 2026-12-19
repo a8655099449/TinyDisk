@@ -382,15 +382,19 @@ pub fn validate_deletable_registry_path(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluates whether an installed application is a protected system/driver component or TinyDisk itself.
-/// Returns `(is_protected, reason)`.
+/// Evaluates whether an installed application is a protected system app, core driver/runtime,
+/// or TinyDisk itself.
+/// Returns `(is_protected, app_category, reason)` where `app_category` is one of:
+/// - `"system_app"` (built-in OS apps like Photos, Video/Movies & TV, Safari, Store, Edge, etc.)
+/// - `"system_core"` (drivers, VC++/.NET runtimes, Windows Update/Defender, SystemComponent, TinyDisk)
+/// - `"user"` (normal third-party applications)
 pub fn evaluate_protected_app(
     name: &str,
     publisher: &str,
     install_location: &str,
     bundle_id: &str,
     is_system_component: bool,
-) -> (bool, String) {
+) -> (bool, &'static str, String) {
     let name_l = name.trim().to_ascii_lowercase();
     let pub_l = publisher.trim().to_ascii_lowercase();
     let loc_norm = normalize_lexical_path(install_location);
@@ -398,22 +402,62 @@ pub fn evaluate_protected_app(
 
     // TinyDisk self-protection
     if name_l.contains("tinydisk") || bid_l.contains("tinydisk") {
-        return (true, "TinyDisk 自身应用，受安全保护".to_string());
+        return (true, "system_core", "TinyDisk 自身应用，受安全保护".to_string());
     }
 
-    // macOS system apps
+    // macOS built-in system apps (/System/Applications/* or com.apple.*)
     if !bid_l.is_empty() && bid_l.starts_with("com.apple.") {
-        return (true, "macOS 系统内置组件 (com.apple.*)".to_string());
+        return (
+            true,
+            "system_app",
+            "macOS 系统内置应用（照片、视频、Safari 等，禁止卸载以防系统功能异常）".to_string(),
+        );
     }
     if is_equal_or_inside(&loc_norm, "/system/applications")
         || is_equal_or_inside(&loc_norm, "/system/library")
     {
-        return (true, "macOS 系统受保护目录应用".to_string());
+        return (
+            true,
+            "system_app",
+            "macOS 系统受保护目录应用（卸载可能导致系统崩溃或功能缺失）".to_string(),
+        );
+    }
+
+    // Windows built-in / inbox system-level apps (Photos, Video, Media Player, Store, Edge, Security, etc.)
+    let is_windows_inbox_app = name_l.contains("microsoft photos")
+        || name_l == "照片"
+        || name_l.contains("windows photos")
+        || name_l.contains("movies & tv")
+        || name_l.contains("films & tv")
+        || name_l.contains("电影和电视")
+        || name_l.contains("windows media player")
+        || name_l.contains("媒体播放器")
+        || name_l.contains("microsoft store")
+        || name_l.contains("应用商店")
+        || name_l.contains("microsoft edge")
+        || name_l.contains("windows security")
+        || name_l.contains("windows 安全中心")
+        || name_l.contains("windows terminal")
+        || name_l.contains("windows calculator")
+        || name_l == "计算器"
+        || name_l.contains("snipping tool")
+        || name_l.contains("截图工具")
+        || name_l.contains("windows camera")
+        || name_l.contains("windows notepad")
+        || name_l.contains("microsoft paint")
+        || name_l.contains("windows subsystem for linux")
+        || loc_norm.contains("/windowsapps/microsoft.");
+    if is_windows_inbox_app {
+        return (
+            true,
+            "system_app",
+            "系统自带核心应用（照片、视频、商店等，已锁定防止误卸载导致系统组件异常）".to_string(),
+        );
     }
 
     // Windows SystemComponent flag
     if is_system_component {
-        return (true, "系统关键组件 (SystemComponent)".to_string());
+        return (true, "system_core", "系统关键组件 (SystemComponent)".to_string());
     }
 
     // Windows Updates / Hotfixes / Defender
@@ -423,7 +467,7 @@ pub fn evaluate_protected_app(
         || name_l.contains("update for microsoft windows")
         || (name_l.contains("windows") && name_l.contains("(kb"))
     {
-        return (true, "Windows 系统更新或安全组件".to_string());
+        return (true, "system_core", "Windows 系统更新或安全组件".to_string());
     }
 
     // Core runtimes (Visual C++ Redistributable, .NET Runtime)
@@ -432,7 +476,11 @@ pub fn evaluate_protected_app(
         || name_l.contains("windows desktop runtime")
         || name_l.contains("asp.net core")
     {
-        return (true, "系统核心运行库（卸载可能导致其他软件无法启动）".to_string());
+        return (
+            true,
+            "system_core",
+            "系统核心运行库（卸载可能导致其他软件无法启动）".to_string(),
+        );
     }
 
     // Graphics / Audio / Chipset Drivers
@@ -454,10 +502,10 @@ pub fn evaluate_protected_app(
         || name_l.starts_with("intel")
         || name_l.starts_with("realtek");
     if is_driver_name && is_hardware_vendor {
-        return (true, "显卡/声卡/芯片组核心硬件驱动".to_string());
+        return (true, "system_core", "显卡/声卡/芯片组核心硬件驱动".to_string());
     }
 
-    (false, String::new())
+    (false, "user", String::new())
 }
 
 /// Extracts clean, high-signal search tokens from an app's name/publisher/bundleId,
@@ -733,40 +781,72 @@ mod tests {
 
     #[test]
     fn detects_protected_system_components_and_drivers() {
-        assert!(
-            evaluate_protected_app(
-                "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
-                "Microsoft Corporation",
-                "",
-                "",
-                false
-            )
-            .0
+        let vcpp = evaluate_protected_app(
+            "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+            "Microsoft Corporation",
+            "",
+            "",
+            false,
         );
-        assert!(
-            evaluate_protected_app(
-                "NVIDIA Graphics Driver 560.94",
-                "NVIDIA Corporation",
-                "C:\\Program Files\\NVIDIA Corporation",
-                "",
-                false
-            )
-            .0
+        assert!(vcpp.0);
+        assert_eq!(vcpp.1, "system_core");
+
+        let nv = evaluate_protected_app(
+            "NVIDIA Graphics Driver 560.94",
+            "NVIDIA Corporation",
+            "C:\\Program Files\\NVIDIA Corporation",
+            "",
+            false,
         );
+        assert!(nv.0);
+        assert_eq!(nv.1, "system_core");
+
+        let safari = evaluate_protected_app(
+            "Safari",
+            "Apple",
+            "/System/Applications/Safari.app",
+            "com.apple.Safari",
+            false,
+        );
+        assert!(safari.0);
+        assert_eq!(safari.1, "system_app");
+
+        let win_photos = evaluate_protected_app(
+            "Microsoft Photos",
+            "Microsoft Corporation",
+            "C:\\Program Files\\WindowsApps\\Microsoft.Windows.Photos",
+            "",
+            false,
+        );
+        assert!(win_photos.0);
+        assert_eq!(win_photos.1, "system_app");
+
+        let win_video = evaluate_protected_app(
+            "电影和电视 (Movies & TV)",
+            "Microsoft Corporation",
+            "",
+            "",
+            false,
+        );
+        assert!(win_video.0);
+        assert_eq!(win_video.1, "system_app");
+
         assert!(
-            evaluate_protected_app("Safari", "Apple", "/System/Applications/Safari.app", "com.apple.Safari", false)
+            evaluate_protected_app("TinyDisk", "TinyDisk", "C:\\Program Files\\TinyDisk", "", false)
                 .0
-        );
-        assert!(
-            evaluate_protected_app("TinyDisk", "TinyDisk", "C:\\Program Files\\TinyDisk", "", false).0
         );
         assert!(
             evaluate_protected_app("AnyHiddenComponent", "Vendor", "", "", true).0
         );
-        assert!(
-            !evaluate_protected_app("Discord", "Discord Inc.", "C:\\Users\\a\\AppData\\Local\\Discord", "com.hnc.Discord", false)
-                .0
+        let discord = evaluate_protected_app(
+            "Discord",
+            "Discord Inc.",
+            "C:\\Users\\a\\AppData\\Local\\Discord",
+            "com.hnc.Discord",
+            false,
         );
+        assert!(!discord.0);
+        assert_eq!(discord.1, "user");
     }
 
     #[test]

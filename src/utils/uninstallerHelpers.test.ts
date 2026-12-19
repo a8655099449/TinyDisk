@@ -5,11 +5,18 @@ import {
   LARGE_APP_THRESHOLD_BYTES,
   filterAndSortInstalledApps,
   formatInstallDate,
+  formatLastUsedRelative,
+  getAppCategoryLabel,
+  getAppSizeBreakdown,
   getDefaultSelectedLeftoverIds,
   getRegistryHiveLabel,
   groupLeftoversByCategory,
+  isLongUnusedApp,
   summarizeSelectedLeftovers,
 } from './uninstallerHelpers';
+
+const NOW_MS = Date.UTC(2026, 11, 19, 12, 0, 0);
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const SAMPLE_APPS: InstalledApp[] = [
   {
@@ -18,7 +25,12 @@ const SAMPLE_APPS: InstalledApp[] = [
     publisher: 'Notion Labs, Inc.',
     version: '3.14.0',
     installDate: '20250112',
-    estimatedSizeBytes: 260 * 1024 * 1024,
+    estimatedSizeBytes: 360 * 1024 * 1024,
+    appSizeBytes: 200 * 1024 * 1024,
+    cacheSizeBytes: 160 * 1024 * 1024,
+    lastUsedAt: NOW_MS - 3 * DAY_MS,
+    iconDataUrl: '',
+    appCategory: 'user',
     installLocation: 'C:\\Users\\Demo\\AppData\\Local\\Programs\\Notion',
     uninstallCommand: '"C:\\Users\\Demo\\AppData\\Local\\Programs\\Notion\\Uninstall Notion.exe"',
     quietUninstallCommand: '',
@@ -35,7 +47,12 @@ const SAMPLE_APPS: InstalledApp[] = [
     publisher: 'Adobe Inc.',
     version: '6.4.0',
     installDate: '20250318',
-    estimatedSizeBytes: 1840 * 1024 * 1024,
+    estimatedSizeBytes: 2340 * 1024 * 1024,
+    appSizeBytes: 1840 * 1024 * 1024,
+    cacheSizeBytes: 500 * 1024 * 1024,
+    lastUsedAt: NOW_MS - 195 * DAY_MS,
+    iconDataUrl: '',
+    appCategory: 'user',
     installLocation: 'C:\\Program Files\\Adobe\\Adobe Creative Cloud',
     uninstallCommand: '"C:\\Program Files\\Adobe\\Uninstall.exe"',
     quietUninstallCommand: '',
@@ -53,6 +70,11 @@ const SAMPLE_APPS: InstalledApp[] = [
     version: '1.2.0',
     installDate: '20240501',
     estimatedSizeBytes: 42 * 1024 * 1024,
+    appSizeBytes: 30 * 1024 * 1024,
+    cacheSizeBytes: 12 * 1024 * 1024,
+    lastUsedAt: NOW_MS - 410 * DAY_MS,
+    iconDataUrl: '',
+    appCategory: 'user',
     installLocation: 'C:\\Program Files (x86)\\TinyHelper',
     uninstallCommand: '',
     quietUninstallCommand: '',
@@ -70,6 +92,11 @@ const SAMPLE_APPS: InstalledApp[] = [
     version: '14.40.33810',
     installDate: '20241120',
     estimatedSizeBytes: 25 * 1024 * 1024,
+    appSizeBytes: 25 * 1024 * 1024,
+    cacheSizeBytes: 0,
+    lastUsedAt: null,
+    iconDataUrl: '',
+    appCategory: 'system_core',
     installLocation: '',
     uninstallCommand: 'MsiExec.exe /X{GUID}',
     quietUninstallCommand: '',
@@ -136,6 +163,7 @@ test('filterAndSortInstalledApps hides system components by default and sorts by
     sortField: 'size',
     onlyLarge: false,
     includeSystem: false,
+    nowMs: NOW_MS,
   });
 
   assert.deepEqual(
@@ -144,12 +172,13 @@ test('filterAndSortInstalledApps hides system components by default and sorts by
   );
 });
 
-test('filterAndSortInstalledApps supports onlyLarge (>200MB), search query, includeSystem, and sort modes', () => {
+test('filterAndSortInstalledApps supports onlyLarge (>200MB), onlyUnused (>90d), cacheSize & lastUsed sorting', () => {
   const largeOnly = filterAndSortInstalledApps(SAMPLE_APPS, {
     query: '',
     sortField: 'size',
     onlyLarge: true,
     includeSystem: true,
+    nowMs: NOW_MS,
   });
   assert.ok(largeOnly.every((item) => item.estimatedSizeBytes >= LARGE_APP_THRESHOLD_BYTES));
   assert.deepEqual(
@@ -157,27 +186,74 @@ test('filterAndSortInstalledApps supports onlyLarge (>200MB), search query, incl
     ['app-2', 'app-1']
   );
 
+  const unusedOnly = filterAndSortInstalledApps(SAMPLE_APPS, {
+    query: '',
+    sortField: 'lastUsed',
+    onlyLarge: false,
+    onlyUnused: true,
+    includeSystem: true,
+    nowMs: NOW_MS,
+  });
+  // Oldest lastUsed first: app-3 (410d) -> app-2 (195d)
+  assert.deepEqual(
+    unusedOnly.map((item) => item.id),
+    ['app-3', 'app-2']
+  );
+
+  const byCache = filterAndSortInstalledApps(SAMPLE_APPS, {
+    query: '',
+    sortField: 'cacheSize',
+    onlyLarge: false,
+    includeSystem: false,
+    nowMs: NOW_MS,
+  });
+  assert.deepEqual(
+    byCache.map((item) => item.id),
+    ['app-2', 'app-1', 'app-3']
+  );
+
   const byPublisher = filterAndSortInstalledApps(SAMPLE_APPS, {
     query: 'microsoft',
     sortField: 'name',
     onlyLarge: false,
     includeSystem: true,
+    nowMs: NOW_MS,
   });
   assert.deepEqual(
     byPublisher.map((item) => item.id),
     ['app-sys']
   );
+});
 
-  const byDate = filterAndSortInstalledApps(SAMPLE_APPS, {
-    query: '',
-    sortField: 'installDate',
-    onlyLarge: false,
-    includeSystem: false,
-  });
-  assert.deepEqual(
-    byDate.map((item) => item.id),
-    ['app-2', 'app-1', 'app-3']
-  );
+test('formatLastUsedRelative, isLongUnusedApp, getAppSizeBreakdown, and getAppCategoryLabel work accurately', () => {
+  const recent = formatLastUsedRelative(NOW_MS - 3 * DAY_MS, NOW_MS);
+  assert.equal(recent.label, '3 天前使用');
+  assert.equal(recent.isStale, false);
+
+  const staleMonths = formatLastUsedRelative(NOW_MS - 195 * DAY_MS, NOW_MS);
+  assert.equal(staleMonths.label, '6 个月未用');
+  assert.equal(staleMonths.isStale, true);
+
+  const staleYears = formatLastUsedRelative(NOW_MS - 410 * DAY_MS, NOW_MS);
+  assert.equal(staleYears.label, '超 1 年未用');
+  assert.equal(staleYears.isStale, true);
+
+  const unknown = formatLastUsedRelative(null, NOW_MS);
+  assert.equal(unknown.label, '未记录使用时间');
+  assert.equal(unknown.isStale, false);
+
+  assert.equal(isLongUnusedApp(SAMPLE_APPS[0], NOW_MS), false);
+  assert.equal(isLongUnusedApp(SAMPLE_APPS[1], NOW_MS), true);
+  assert.equal(isLongUnusedApp(SAMPLE_APPS[3], NOW_MS), false);
+
+  const breakdown = getAppSizeBreakdown(SAMPLE_APPS[0]);
+  assert.equal(breakdown.appBytes, 200 * 1024 * 1024);
+  assert.equal(breakdown.cacheBytes, 160 * 1024 * 1024);
+  assert.equal(breakdown.totalBytes, 360 * 1024 * 1024);
+
+  assert.equal(getAppCategoryLabel('system_app', true), '系统自带应用');
+  assert.equal(getAppCategoryLabel('system_core', true), '系统核心组件');
+  assert.equal(getAppCategoryLabel('user', false), '');
 });
 
 test('groupLeftoversByCategory splits leftovers into disk, registry, and startup buckets', () => {

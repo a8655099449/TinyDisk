@@ -19,6 +19,12 @@ pub struct InstalledApp {
     pub version: String,
     pub install_date: String,
     pub estimated_size_bytes: u64,
+    pub app_size_bytes: u64,
+    pub cache_size_bytes: u64,
+    pub last_used_at: Option<u64>,
+    pub icon_data_url: String,
+    /// `"user"` | `"system_app"` | `"system_core"`
+    pub app_category: String,
     pub install_location: String,
     pub uninstall_command: String,
     pub quiet_uninstall_command: String,
@@ -28,6 +34,32 @@ pub struct InstalledApp {
     pub is_system_component: bool,
     pub is_protected: bool,
     pub protect_reason: String,
+}
+
+/// Minimal zero-dependency RFC 4648 base64 encoder for PNG icon data URLs.
+#[allow(dead_code)]
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -96,6 +128,12 @@ pub async fn list_installed_apps(
 pub async fn run_standard_uninstall(
     app: InstalledApp,
 ) -> Result<UninstallExecutionResult, String> {
+    if app.is_protected {
+        return Err(format!(
+            "安全保护：禁止卸载受保护的系统应用或核心组件 ({})",
+            app.protect_reason
+        ));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {

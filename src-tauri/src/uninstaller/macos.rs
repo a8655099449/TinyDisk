@@ -1,3 +1,5 @@
+use super::encode_base64;
+use super::leftovers::estimate_app_cache_and_usage;
 use super::safety::{evaluate_protected_app, normalize_lexical_path, validate_deletable_fs_path};
 use super::{
     CleanupExecutionResult, CleanupFailedItem, InstalledApp, LeftoverItem,
@@ -8,7 +10,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn bundle_size_bytes(app_path: &Path) -> u64 {
     let mut total: u64 = 0;
@@ -59,6 +61,124 @@ fn read_info_plist_json(app_path: &Path) -> Option<serde_json::Value> {
         return None;
     }
     serde_json::from_slice(&output.stdout).ok()
+}
+
+/// Converts a macOS `.app` bundle's `.icns` icon to a 64x64 PNG data URL using built-in `sips`.
+fn extract_macos_app_icon(app_path: &Path, plist: Option<&serde_json::Value>) -> String {
+    let resources = app_path.join("Contents").join("Resources");
+    if !resources.is_dir() {
+        return String::new();
+    }
+
+    let mut icns_path: Option<PathBuf> = plist
+        .and_then(|v| {
+            v.get("CFBundleIconFile")
+                .or_else(|| v.get("CFBundleIconName"))
+                .and_then(|s| s.as_str())
+        })
+        .map(|raw| {
+            let name = raw.trim();
+            if name.to_ascii_lowercase().ends_with(".icns") {
+                resources.join(name)
+            } else {
+                resources.join(format!("{}.icns", name))
+            }
+        })
+        .filter(|p| p.is_file());
+
+    if icns_path.is_none() {
+        if let Ok(entries) = std::fs::read_dir(&resources) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("icns") {
+                    icns_path = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(icon_file) = icns_path else {
+        return String::new();
+    };
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_png = std::env::temp_dir().join(format!("tinydisk-mac-ico-{}-{}.png", std::process::id(), ts));
+    let ok = Command::new("sips")
+        .args(["-s", "format", "png", "-z", "64", "64"])
+        .arg(&icon_file)
+        .arg("--out")
+        .arg(&tmp_png)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !ok {
+        let _ = std::fs::remove_file(&tmp_png);
+        return String::new();
+    }
+
+    let data_url = std::fs::read(&tmp_png)
+        .ok()
+        .filter(|bytes| !bytes.is_empty() && bytes.len() <= 64 * 1024)
+        .map(|bytes| format!("data:image/png;base64,{}", encode_base64(&bytes)))
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp_png);
+    data_url
+}
+
+/// Parses Spotlight `kMDItemLastUsedDate` (e.g. `2025-03-10 08:15:22 +0000`) into Unix ms.
+fn parse_mdls_utc_timestamp_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "(null)" {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let date_parts: Vec<i64> = parts[0].split('-').filter_map(|s| s.parse().ok()).collect();
+    let time_parts: Vec<i64> = parts[1].split(':').filter_map(|s| s.parse().ok()).collect();
+    if date_parts.len() != 3 || time_parts.len() != 3 {
+        return None;
+    }
+    let (y, m, d) = (date_parts[0], date_parts[1], date_parts[2]);
+    let (hh, mm, ss) = (time_parts[0], time_parts[1], time_parts[2]);
+    // Howard Hinnant's civil-from-days inverse (UTC)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    let secs = days_since_epoch * 86_400 + hh * 3600 + mm * 60 + ss;
+    if secs <= 0 {
+        return None;
+    }
+    Some((secs as u64).saturating_mul(1000))
+}
+
+fn read_macos_last_used_ms(app_path: &Path) -> Option<u64> {
+    if let Ok(out) = Command::new("mdls")
+        .args(["-raw", "-name", "kMDItemLastUsedDate"])
+        .arg(app_path)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(ms) = parse_mdls_utc_timestamp_ms(&text) {
+                return Some(ms);
+            }
+        }
+    }
+    std::fs::metadata(app_path)
+        .ok()
+        .and_then(|m| m.accessed().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
 }
 
 fn derive_publisher_from_bundle_id(bundle_id: &str) -> String {
@@ -163,7 +283,7 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
             continue;
         }
 
-        let (is_protected, protect_reason) = evaluate_protected_app(
+        let (is_protected, app_category, protect_reason) = evaluate_protected_app(
             &name,
             &publisher,
             &path_str,
@@ -178,7 +298,18 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
             .map(|d| format_unix_date(d.as_secs()))
             .unwrap_or_default();
 
-        let estimated_size_bytes = bundle_size_bytes(&app_path);
+        let app_size_bytes = bundle_size_bytes(&app_path);
+        let (cache_size_bytes, cache_last_used_ms) =
+            estimate_app_cache_and_usage(&name, &path_str, &bundle_id);
+        let spotlight_last_used = read_macos_last_used_ms(&app_path);
+        let last_used_at = match (spotlight_last_used, cache_last_used_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let estimated_size_bytes = app_size_bytes.saturating_add(cache_size_bytes);
+        let icon_data_url = extract_macos_app_icon(&app_path, plist.as_ref());
 
         apps.push(InstalledApp {
             id: if bundle_id.is_empty() {
@@ -191,6 +322,11 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
             version,
             install_date,
             estimated_size_bytes,
+            app_size_bytes,
+            cache_size_bytes,
+            last_used_at,
+            icon_data_url,
+            app_category: app_category.to_string(),
             install_location: path_str,
             uninstall_command: String::new(),
             quiet_uninstall_command: String::new(),

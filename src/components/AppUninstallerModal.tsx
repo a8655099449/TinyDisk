@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   CheckSquare,
+  Clock,
   Database,
   FolderOpen,
   HardDrive,
@@ -39,6 +40,9 @@ import {
 import {
   filterAndSortInstalledApps,
   formatInstallDate,
+  formatLastUsedRelative,
+  getAppCategoryLabel,
+  getAppSizeBreakdown,
   getDefaultSelectedLeftoverIds,
   getLeftoverKindLabel,
   getRegistryHiveLabel,
@@ -66,6 +70,51 @@ interface AppUninstallerModalProps {
   onShowToast?: (message: string) => void;
 }
 
+const FALLBACK_AVATAR_BG = [
+  'bg-blue-500/12 text-blue-700 dark:text-blue-300 border-blue-500/20',
+  'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/20',
+  'bg-violet-500/12 text-violet-700 dark:text-violet-300 border-violet-500/20',
+  'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/20',
+  'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/20',
+  'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/20',
+];
+
+const AppIconAvatar: React.FC<{ app: InstalledApp }> = ({ app }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [app.iconDataUrl]);
+
+  if (app.iconDataUrl && !imgFailed) {
+    return (
+      <img
+        src={app.iconDataUrl}
+        alt=""
+        data-testid={`app-icon-${app.id}`}
+        onError={() => setImgFailed(true)}
+        className="w-9 h-9 rounded-lg object-contain shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+      />
+    );
+  }
+
+  let hash = 0;
+  for (let i = 0; i < app.name.length; i++) {
+    hash = (hash * 31 + app.name.charCodeAt(i)) >>> 0;
+  }
+  const tone = FALLBACK_AVATAR_BG[hash % FALLBACK_AVATAR_BG.length];
+  const initial = (app.name.trim()[0] || '?').toUpperCase();
+
+  return (
+    <div
+      data-testid={`app-icon-${app.id}`}
+      className={`w-9 h-9 rounded-lg border flex items-center justify-center text-sm font-bold shrink-0 select-none ${tone}`}
+    >
+      {initial}
+    </div>
+  );
+};
+
 export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
   isOpen,
   isNativeTauri,
@@ -82,6 +131,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [sortField, setSortField] = useState<AppSortField>('size');
   const [onlyLarge, setOnlyLarge] = useState(false);
+  const [onlyUnused, setOnlyUnused] = useState(false);
   const [includeSystem, setIncludeSystem] = useState(false);
 
   // Active workflow state
@@ -143,15 +193,24 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
         query: searchQuery,
         sortField,
         onlyLarge,
+        onlyUnused,
         includeSystem,
       }),
-    [apps, searchQuery, sortField, onlyLarge, includeSystem]
+    [apps, searchQuery, sortField, onlyLarge, onlyUnused, includeSystem]
   );
 
-  const totalListedBytes = useMemo(
-    () => filteredApps.reduce((acc, app) => acc + Math.max(0, app.estimatedSizeBytes), 0),
-    [filteredApps]
-  );
+  const footprintTotals = useMemo(() => {
+    let totalBytes = 0;
+    let bodyBytes = 0;
+    let cacheBytes = 0;
+    for (const app of filteredApps) {
+      const b = getAppSizeBreakdown(app);
+      totalBytes += b.totalBytes;
+      bodyBytes += b.appBytes;
+      cacheBytes += b.cacheBytes;
+    }
+    return { totalBytes, bodyBytes, cacheBytes };
+  }, [filteredApps]);
 
   const groupedLeftovers = useMemo(() => groupLeftoversByCategory(leftovers), [leftovers]);
 
@@ -186,6 +245,10 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
   };
 
   const handleStandardUninstall = async (app: InstalledApp) => {
+    if (app.isProtected) {
+      onShowToast?.(`系统安全保护：禁止卸载「${app.name}」（${app.protectReason}）`);
+      return;
+    }
     setActiveApp(app);
     setReviewMode('standard');
     setUninstallResult(null);
@@ -220,8 +283,8 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
     setCleanupResult(null);
     setPermanentDelete(false);
     setStage('busy');
-    setBusyTitle(`正在深度扫描「${app.name}」相关残留项…`);
-    setBusySubtitle('仅检测用户配置、缓存目录、快捷方式、自启项与注册表键，不会删除应用本体');
+    setBusyTitle(`正在深度扫描「${app.name}」相关缓存与残留项…`);
+    setBusySubtitle('仅检测用户配置、缓存目录、快捷方式与注册表键，不会删除应用本体');
 
     try {
       const discovered = await scanAppLeftovers(app, false);
@@ -400,7 +463,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
         aria-modal="true"
         aria-labelledby="app-uninstaller-modal-title"
         data-testid="app-uninstaller-modal"
-        className="w-full max-w-4xl h-[84vh] max-h-[780px] flex flex-col bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-700/80 overflow-hidden"
+        className="w-full max-w-[980px] h-[85vh] max-h-[800px] flex flex-col bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-700/80 overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -435,7 +498,8 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {stage === 'list' && '原生卸载后自动追踪清理残留文件、注册表项与开机自启'}
+                {stage === 'list' &&
+                  '清晰透视本体与缓存占用、上次使用时间；系统级应用已自动标注并锁定防误删'}
                 {stage === 'busy' && (activeApp?.name ?? '正在处理')}
                 {stage === 'force_confirm' && `高风险操作确认 · ${activeApp?.name ?? ''}`}
                 {stage === 'leftovers' &&
@@ -443,7 +507,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                     reviewMode === 'force'
                       ? '强制卸载待清理清单'
                       : reviewMode === 'leftovers_only'
-                      ? '专项残留扫描结果'
+                      ? '专项缓存与残留扫描'
                       : '卸载后残留复核'
                   }`}
               </p>
@@ -465,15 +529,15 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
         {stage === 'list' && (
           <>
             {/* Filter & Control Toolbar */}
-            <div className="px-5 py-3 border-b border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center gap-2.5 shrink-0">
-              <div className="relative flex-1 min-w-[200px]">
+            <div className="px-5 py-3 border-b border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center gap-2 shrink-0">
+              <div className="relative flex-1 min-w-[190px]">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   data-testid="uninstaller-search-input"
-                  placeholder="搜索应用名称、发布商或路径..."
+                  placeholder="搜索应用名称、发布商或系统标签..."
                   className="w-full h-8 pl-8 pr-7 text-xs rounded-md bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
                 />
                 {searchQuery && (
@@ -495,7 +559,9 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                 aria-label="排序方式"
                 className="h-8 px-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
               >
-                <option value="size">按占用大小</option>
+                <option value="size">按总占用</option>
+                <option value="cacheSize">按缓存占用</option>
+                <option value="lastUsed">按最久未用</option>
                 <option value="name">按名称 A-Z</option>
                 <option value="installDate">按安装日期</option>
               </select>
@@ -504,7 +570,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                 type="button"
                 data-testid="uninstaller-large-filter"
                 onClick={() => setOnlyLarge((v) => !v)}
-                className={`h-8 px-2.5 text-xs font-medium rounded-md border transition-colors ${
+                className={`h-8 px-2.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
                   onlyLarge
                     ? 'bg-blue-600 text-white border-blue-600'
                     : 'bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -513,7 +579,22 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                 &gt; 200 MB
               </button>
 
-              <label className="inline-flex items-center gap-1.5 h-8 px-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+              <button
+                type="button"
+                data-testid="uninstaller-unused-filter"
+                onClick={() => setOnlyUnused((v) => !v)}
+                title="仅筛选超过 90 天未使用的应用，便于清理闲置软件"
+                className={`inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                  onlyUnused
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>长期未用</span>
+              </button>
+
+              <label className="inline-flex items-center gap-1.5 h-8 px-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none whitespace-nowrap">
                 <input
                   type="checkbox"
                   data-testid="uninstaller-show-system"
@@ -521,7 +602,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                   onChange={(e) => setIncludeSystem(e.target.checked)}
                   className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500"
                 />
-                <span>显示系统组件</span>
+                <span>显示隐藏系统组件</span>
               </label>
 
               <button
@@ -536,22 +617,35 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
             </div>
 
             {/* Compact Metadata Summary Strip */}
-            <div className="px-5 py-2 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-900/50 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
-              <div className="flex items-center gap-2 tabular-nums">
+            <div className="px-5 py-2 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-900/50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+              <div className="flex items-center gap-2 tabular-nums flex-wrap">
                 <span>
                   共 <strong className="text-slate-700 dark:text-slate-200">{filteredApps.length}</strong> 个应用
                 </span>
                 <span>·</span>
                 <span>
-                  已统计体积{' '}
+                  总占用{' '}
                   <strong className="text-slate-700 dark:text-slate-200">
-                    {formatBytes(totalListedBytes)}
+                    {formatBytes(footprintTotals.totalBytes)}
+                  </strong>
+                </span>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-[2px] bg-blue-500 inline-block" />
+                  本体 {formatBytes(footprintTotals.bodyBytes)}
+                </span>
+                <span>+</span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-[2px] bg-amber-400 inline-block" />
+                  缓存{' '}
+                  <strong className="text-amber-700 dark:text-amber-400">
+                    {formatBytes(footprintTotals.cacheBytes)}
                   </strong>
                 </span>
               </div>
-              <div className="hidden sm:flex items-center gap-1.5 text-slate-400 dark:text-slate-500">
+              <div className="hidden md:flex items-center gap-1.5 text-slate-400 dark:text-slate-500">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                <span>系统驱动与核心运行库已自动锁定保护</span>
+                <span>系统照片/视频/驱动与核心运行库已锁定禁止卸载</span>
               </div>
             </div>
 
@@ -560,7 +654,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
               {isLoadingList ? (
                 <div className="h-full min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-slate-500 dark:text-slate-400">
                   <Loader2 className="w-6 h-6 animate-spin text-blue-500" />
-                  <p className="text-xs">正在读取已安装应用列表…</p>
+                  <p className="text-xs">正在读取已安装应用、图标与缓存占用…</p>
                 </div>
               ) : listError ? (
                 <div className="p-8 flex flex-col items-center justify-center text-center gap-3">
@@ -583,106 +677,192 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                   <p className="text-xs">没有匹配当前筛选条件的应用</p>
                 </div>
               ) : (
-                filteredApps.map((app) => (
-                  <div
-                    key={app.id}
-                    data-testid={`uninstaller-app-row-${app.id}`}
-                    className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/90 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {app.name}
-                        </span>
-                        {app.version && (
-                          <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
-                            v{app.version}
-                          </span>
-                        )}
-                        {app.isProtected && (
-                          <span
-                            data-testid={`protected-badge-${app.id}`}
-                            title={app.protectReason || '受保护的系统组件，禁止强制卸载'}
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/60 px-1.5 py-0.5 rounded"
+                filteredApps.map((app) => {
+                  const sizeInfo = getAppSizeBreakdown(app);
+                  const lastUsed = formatLastUsedRelative(app.lastUsedAt);
+                  const categoryLabel = getAppCategoryLabel(app.appCategory, app.isProtected);
+                  const bodyPct =
+                    sizeInfo.totalBytes > 0
+                      ? Math.max(0, Math.min(100, (sizeInfo.appBytes / sizeInfo.totalBytes) * 100))
+                      : 100;
+                  const cachePct =
+                    sizeInfo.totalBytes > 0 ? Math.max(0, 100 - bodyPct) : 0;
+
+                  return (
+                    <div
+                      key={app.id}
+                      data-testid={`uninstaller-app-row-${app.id}`}
+                      className={`px-5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 transition-colors ${
+                        app.isProtected
+                          ? 'bg-slate-50/45 dark:bg-slate-800/20 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                          : 'hover:bg-slate-50/90 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      {/* Left: Icon + Name + Category Badge + Publisher & Last-Used Time */}
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <AppIconAvatar app={app} />
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {app.name}
+                            </span>
+                            {app.version && (
+                              <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                                v{app.version}
+                              </span>
+                            )}
+                            {app.isProtected && (
+                              <span
+                                data-testid={`protected-badge-${app.id}`}
+                                title={app.protectReason || '受保护的系统应用或核心组件，已锁定防止误卸载'}
+                                className={`inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded border ${
+                                  app.appCategory === 'system_app'
+                                    ? 'text-orange-700 dark:text-orange-300 bg-orange-50 dark:bg-orange-950/50 border-orange-200/80 dark:border-orange-800/60'
+                                    : 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200/80 dark:border-amber-800/60'
+                                }`}
+                              >
+                                <Lock className="w-3 h-3 shrink-0" />
+                                <span>{categoryLabel || '系统受保护'}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 flex-wrap">
+                            <span className="truncate max-w-[180px]">
+                              {app.publisher || '未知发布商'}
+                            </span>
+                            <span>·</span>
+                            <span className="shrink-0">{getRegistryHiveLabel(app.registryHive)}</span>
+                            <span>·</span>
+                            <span
+                              data-testid={`last-used-${app.id}`}
+                              title={
+                                lastUsed.exactDate
+                                  ? `上次使用日期：${lastUsed.exactDate}（安装日期：${formatInstallDate(app.installDate)}）`
+                                  : `安装日期：${formatInstallDate(app.installDate)}`
+                              }
+                              className={`inline-flex items-center gap-1 shrink-0 tabular-nums ${
+                                lastUsed.isStale
+                                  ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              <Clock className="w-3 h-3 shrink-0 opacity-80" />
+                              <span>{lastUsed.label}</span>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Middle-Right: Body Size vs Cache Size Breakdown */}
+                      <div className="flex items-center justify-between lg:justify-end gap-4 shrink-0">
+                        <div
+                          data-testid={`app-size-breakdown-${app.id}`}
+                          className="text-left lg:text-right min-w-[172px] tabular-nums"
+                        >
+                          <div className="flex items-center lg:justify-end gap-2">
+                            <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {sizeInfo.totalBytes > 0 ? formatBytes(sizeInfo.totalBytes) : '未统计'}
+                            </span>
+                            {sizeInfo.totalBytes > 0 && (
+                              <div
+                                className="w-14 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex shrink-0"
+                                title={`本体 ${formatBytes(sizeInfo.appBytes)} + 缓存 ${formatBytes(sizeInfo.cacheBytes)}`}
+                              >
+                                <div
+                                  style={{ width: `${bodyPct}%` }}
+                                  className="h-full bg-blue-500 dark:bg-blue-400"
+                                />
+                                {sizeInfo.cacheBytes > 0 && (
+                                  <div
+                                    style={{ width: `${Math.max(6, cachePct)}%` }}
+                                    className="h-full bg-amber-400 dark:bg-amber-400"
+                                  />
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            <span>本体 {formatBytes(sizeInfo.appBytes)}</span>
+                            <span className="mx-1 text-slate-300 dark:text-slate-600">·</span>
+                            <span
+                              className={
+                                sizeInfo.cacheBytes >= 50 * 1024 * 1024
+                                  ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                  : ''
+                              }
+                            >
+                              缓存 {formatBytes(sizeInfo.cacheBytes)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Action Buttons */}
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`btn-standard-uninstall-${app.id}`}
+                            onClick={() => void handleStandardUninstall(app)}
+                            disabled={app.isProtected}
+                            title={
+                              app.isProtected
+                                ? `已锁定防误删：${app.protectReason}`
+                                : '运行应用自带卸载程序，完成后自动深度扫描残留'
+                            }
+                            className="h-7 px-2.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-500 disabled:cursor-not-allowed"
                           >
-                            <Lock className="w-3 h-3" />
-                            <span>受保护</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        <span className="truncate">{app.publisher || '未知发布商'}</span>
-                        <span>·</span>
-                        <span className="shrink-0 tabular-nums">
-                          {formatInstallDate(app.installDate)}
-                        </span>
-                        <span>·</span>
-                        <span className="shrink-0">{getRegistryHiveLabel(app.registryHive)}</span>
-                      </div>
-                    </div>
+                            {app.isProtected ? '已锁定' : '常规卸载'}
+                          </button>
 
-                    <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                      <div className="text-right min-w-[76px] tabular-nums">
-                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                          {app.estimatedSizeBytes > 0 ? formatBytes(app.estimatedSizeBytes) : '未统计'}
-                        </span>
-                      </div>
+                          <button
+                            type="button"
+                            data-testid={`btn-force-uninstall-${app.id}`}
+                            onClick={() => handleStartForceUninstall(app)}
+                            disabled={app.isProtected}
+                            title={
+                              app.isProtected
+                                ? `已锁定保护：${app.protectReason || '系统关键组件禁止强制卸载'}`
+                                : '终止运行中进程并直接清理主目录、注册表与自启项'
+                            }
+                            className="h-7 px-2.5 text-xs font-medium rounded-md border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                          >
+                            强制卸载
+                          </button>
 
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          data-testid={`btn-standard-uninstall-${app.id}`}
-                          onClick={() => void handleStandardUninstall(app)}
-                          disabled={app.isProtected && app.registryHive === 'macOS'}
-                          title={
-                            app.isProtected && app.registryHive === 'macOS'
-                              ? app.protectReason
-                              : '运行应用自带卸载程序，完成后自动深度扫描残留'
-                          }
-                          className="h-7 px-2.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          常规卸载
-                        </button>
+                          <button
+                            type="button"
+                            data-testid={`btn-scan-leftovers-${app.id}`}
+                            onClick={() => void handleScanLeftoversOnly(app)}
+                            title={
+                              app.isProtected
+                                ? '仅扫描该应用的可安全清理缓存，不影响应用本体'
+                                : '仅扫描关联缓存与残留数据，不卸载应用本体'
+                            }
+                            className="h-7 px-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                          >
+                            {app.isProtected ? '仅清缓存' : '仅扫残留'}
+                          </button>
 
-                        <button
-                          type="button"
-                          data-testid={`btn-force-uninstall-${app.id}`}
-                          onClick={() => handleStartForceUninstall(app)}
-                          disabled={app.isProtected}
-                          title={
-                            app.isProtected
-                              ? `已锁定保护：${app.protectReason || '系统关键组件禁止强制卸载'}`
-                              : '终止运行中进程并直接清理主目录、注册表与自启项'
-                          }
-                          className="h-7 px-2.5 text-xs font-medium rounded-md border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
-                        >
-                          强制卸载
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid={`btn-scan-leftovers-${app.id}`}
-                          onClick={() => void handleScanLeftoversOnly(app)}
-                          title="仅扫描关联残留数据与注册表项"
-                          className="h-7 px-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                        >
-                          仅扫残留
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenPath(app.installLocation, app.name)}
-                          disabled={!app.installLocation}
-                          title={app.installLocation ? `打开安装目录：${app.installLocation}` : '无记录的安装目录'}
-                          aria-label={`打开 ${app.name} 安装目录`}
-                          className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenPath(app.installLocation, app.name)}
+                            disabled={!app.installLocation}
+                            title={
+                              app.installLocation
+                                ? `打开安装目录：${app.installLocation}`
+                                : '无记录的安装目录'
+                            }
+                            aria-label={`打开 ${app.name} 安装目录`}
+                            className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </>

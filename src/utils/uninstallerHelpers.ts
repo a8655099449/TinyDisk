@@ -1,4 +1,5 @@
 import type {
+  AppCategory,
   AppSortField,
   InstalledApp,
   LeftoverGroup,
@@ -8,12 +9,114 @@ import type {
 } from '../types/uninstaller';
 
 export const LARGE_APP_THRESHOLD_BYTES = 200 * 1024 * 1024; // 200 MB
+export const STALE_UNUSED_DAYS = 90;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface FilterInstalledAppsOptions {
   query: string;
   sortField: AppSortField;
   onlyLarge: boolean;
+  onlyUnused?: boolean;
   includeSystem: boolean;
+  nowMs?: number;
+}
+
+export interface AppSizeBreakdown {
+  appBytes: number;
+  cacheBytes: number;
+  totalBytes: number;
+  cacheRatio: number;
+}
+
+/**
+ * Returns a consistent body/cache/total byte breakdown for an app.
+ */
+export function getAppSizeBreakdown(app: InstalledApp): AppSizeBreakdown {
+  const cacheBytes = Math.max(0, app.cacheSizeBytes || 0);
+  const appBytes =
+    app.appSizeBytes > 0
+      ? app.appSizeBytes
+      : Math.max(0, (app.estimatedSizeBytes || 0) - cacheBytes);
+  const totalBytes = Math.max(app.estimatedSizeBytes || 0, appBytes + cacheBytes);
+  const cacheRatio = totalBytes > 0 ? Math.min(1, cacheBytes / totalBytes) : 0;
+  return { appBytes, cacheBytes, totalBytes, cacheRatio };
+}
+
+/**
+ * Returns true if the app has a recorded last-used timestamp older than `staleDays` (default 90 days).
+ */
+export function isLongUnusedApp(
+  app: InstalledApp,
+  nowMs: number = Date.now(),
+  staleDays: number = STALE_UNUSED_DAYS
+): boolean {
+  if (app.lastUsedAt === null || app.lastUsedAt === undefined || app.lastUsedAt <= 0) {
+    return false;
+  }
+  return nowMs - app.lastUsedAt >= staleDays * DAY_MS;
+}
+
+export interface LastUsedSummary {
+  label: string;
+  isStale: boolean;
+  daysAgo: number | null;
+  exactDate: string;
+}
+
+/**
+ * Formats an app's last-used Unix timestamp (ms) into a scannable Chinese relative string.
+ */
+export function formatLastUsedRelative(
+  lastUsedAt: number | null | undefined,
+  nowMs: number = Date.now()
+): LastUsedSummary {
+  if (lastUsedAt === null || lastUsedAt === undefined || lastUsedAt <= 0) {
+    return {
+      label: '未记录使用时间',
+      isStale: false,
+      daysAgo: null,
+      exactDate: '',
+    };
+  }
+
+  const d = new Date(lastUsedAt);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const exactDate = `${yyyy}-${mm}-${dd}`;
+
+  const diffMs = Math.max(0, nowMs - lastUsedAt);
+  const days = Math.floor(diffMs / DAY_MS);
+
+  if (days === 0) {
+    return { label: '今天使用', isStale: false, daysAgo: 0, exactDate };
+  }
+  if (days === 1) {
+    return { label: '昨天使用', isStale: false, daysAgo: 1, exactDate };
+  }
+  if (days < 7) {
+    return { label: `${days} 天前使用`, isStale: false, daysAgo: days, exactDate };
+  }
+  if (days < 30) {
+    const weeks = Math.floor(days / 7);
+    return { label: `${weeks} 周前使用`, isStale: false, daysAgo: days, exactDate };
+  }
+  if (days < STALE_UNUSED_DAYS) {
+    const months = Math.floor(days / 30);
+    return { label: `${months} 个月前使用`, isStale: false, daysAgo: days, exactDate };
+  }
+  if (days < 365) {
+    const months = Math.floor(days / 30);
+    return { label: `${months} 个月未用`, isStale: true, daysAgo: days, exactDate };
+  }
+  const years = Math.floor(days / 365);
+  return { label: `超 ${years} 年未用`, isStale: true, daysAgo: days, exactDate };
+}
+
+export function getAppCategoryLabel(category: AppCategory, isProtected: boolean): string {
+  if (category === 'system_app') return '系统自带应用';
+  if (category === 'system_core') return '系统核心组件';
+  return isProtected ? '系统受保护' : '';
 }
 
 /**
@@ -24,19 +127,26 @@ export function filterAndSortInstalledApps(
   options: FilterInstalledAppsOptions
 ): InstalledApp[] {
   const normalizedQuery = options.query.trim().toLowerCase();
+  const nowMs = options.nowMs ?? Date.now();
 
   const filtered = apps.filter((app) => {
     if (!options.includeSystem && app.isSystemComponent) {
       return false;
     }
-    if (options.onlyLarge && app.estimatedSizeBytes < LARGE_APP_THRESHOLD_BYTES) {
+    const { totalBytes } = getAppSizeBreakdown(app);
+    if (options.onlyLarge && totalBytes < LARGE_APP_THRESHOLD_BYTES) {
+      return false;
+    }
+    if (options.onlyUnused && !isLongUnusedApp(app, nowMs)) {
       return false;
     }
     if (normalizedQuery.length > 0) {
+      const categoryLabel = getAppCategoryLabel(app.appCategory, app.isProtected);
       const haystack = [
         app.name,
         app.publisher,
         app.version,
+        categoryLabel,
         app.bundleId ?? '',
         app.installLocation ?? '',
       ]
@@ -50,11 +160,32 @@ export function filterAndSortInstalledApps(
   });
 
   return filtered.sort((a, b) => {
+    const sizeA = getAppSizeBreakdown(a);
+    const sizeB = getAppSizeBreakdown(b);
+
     if (options.sortField === 'size') {
-      if (b.estimatedSizeBytes !== a.estimatedSizeBytes) {
-        return b.estimatedSizeBytes - a.estimatedSizeBytes;
+      if (sizeB.totalBytes !== sizeA.totalBytes) {
+        return sizeB.totalBytes - sizeA.totalBytes;
       }
       return a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base' });
+    }
+    if (options.sortField === 'cacheSize') {
+      if (sizeB.cacheBytes !== sizeA.cacheBytes) {
+        return sizeB.cacheBytes - sizeA.cacheBytes;
+      }
+      if (sizeB.totalBytes !== sizeA.totalBytes) {
+        return sizeB.totalBytes - sizeA.totalBytes;
+      }
+      return a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base' });
+    }
+    if (options.sortField === 'lastUsed') {
+      // Longest unused (oldest timestamp) first; unknown timestamps placed at bottom
+      const tsA = a.lastUsedAt && a.lastUsedAt > 0 ? a.lastUsedAt : Number.MAX_SAFE_INTEGER;
+      const tsB = b.lastUsedAt && b.lastUsedAt > 0 ? b.lastUsedAt : Number.MAX_SAFE_INTEGER;
+      if (tsA !== tsB) {
+        return tsA - tsB;
+      }
+      return sizeB.totalBytes - sizeA.totalBytes;
     }
     if (options.sortField === 'installDate') {
       const dateA = normalizeDateKey(a.installDate);
@@ -62,7 +193,7 @@ export function filterAndSortInstalledApps(
       if (dateB !== dateA) {
         return dateB.localeCompare(dateA);
       }
-      return b.estimatedSizeBytes - a.estimatedSizeBytes;
+      return sizeB.totalBytes - sizeA.totalBytes;
     }
     return a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base' });
   });
