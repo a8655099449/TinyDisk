@@ -2,6 +2,12 @@
 
 本项目遵循「逢 10 进 1」版本号规则，每次正式发版均自动归档更新要点至本文件与 `docs/releases/`。
 
+## [v0.1.2] - 2026-12-19
+
+## 变更记录
+- refactor(windows): extract update_max_time helper function (62bb8a8)
+- feat(uninstaller): enhance app metadata, usage stats, and safety categorization (cc2e3bb)
+
 ## [v0.1.1] - 2026-12-19
 
 ## 新增功能
