@@ -11,7 +11,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { CheckCircle2, FolderUp, Sparkles, X } from 'lucide-react';
+import { CheckCircle2, FolderUp, Info, Sparkles, X } from 'lucide-react';
 import { AnalyzerToolbar, TargetOption } from './components/AnalyzerToolbar';
 import { DiskOverviewView, OverviewDiskItem } from './components/DiskOverviewView';
 import { TreemapCanvasView } from './components/TreemapCanvasView';
@@ -29,6 +29,7 @@ import {
   DiskNode,
   DuplicateGroup,
   EmptyDirItem,
+  ExtensionSummaryItem,
   FileCategory,
   FreedSessionEntry,
   ScanProgressPayload,
@@ -48,7 +49,15 @@ import {
   MAX_VIEWPORT_DEPTH,
   mergeSubtreeByPath,
   needsDeeperSubtree,
+  upsertChildNodeByParentPath,
 } from './utils/scanProgress';
+import {
+  buildCleanupItemsCsv,
+  buildDiskSummaryMarkdown,
+  buildExtensionSummaryCsv,
+  buildLargestFilesCsv,
+  downloadTextReport,
+} from './utils/reportExporter';
 import {
   isWebCompatibilityMode,
   safeLocalStorage,
@@ -82,8 +91,10 @@ import {
 } from './utils/snapshotDiff';
 import {
   archiveAndCleanNativePath,
+  cancelNativeDuplicateScan,
   cancelNativeScan,
   findNativeDuplicateFiles,
+  getNativeExtensionSummary,
   getNativeLargestFiles,
   getNativeSubtree,
   isTauriDesktop,
@@ -92,6 +103,7 @@ import {
   listenNativeFileDrop,
   moveItemsToNativeTrash,
   moveItemToNativeTrash,
+  openFullDiskAccessSettings,
   openNativeItem,
   permanentlyDeleteNativeItems,
   pickNativeDirectory,
@@ -220,6 +232,9 @@ export default function App() {
   const [scannedPresetIds, setScannedPresetIds] = useState<Record<string, boolean>>({});
   const [previewScanTree, setPreviewScanTree] = useState<DiskNode | null>(null);
   const [nativeListFiles, setNativeListFiles] = useState<DiskNode[] | null>(null);
+  const [nativeExtensionSummary, setNativeExtensionSummary] = useState<
+    ExtensionSummaryItem[] | null
+  >(null);
 
   const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
@@ -621,6 +636,13 @@ export default function App() {
 
         if (activeScanTokenRef.current !== token) return;
         setScannedTreeMap((prev) => ({ ...prev, [pathToScan]: tree }));
+        setSavedSnapshotsByRoot((prev) => {
+          if (prev[tree.path]) return prev;
+          return {
+            ...prev,
+            [tree.path]: createScanSnapshot(tree, '首次扫描基准'),
+          };
+        });
         setPermissionDeniedByTarget((prev) => ({
           ...prev,
           [pathToScan]: lastDeniedCount,
@@ -730,12 +752,21 @@ export default function App() {
   }, [deferredFilterQuery, viewRoot]);
 
   // Snapshot Diff calculation ("是谁吃满了我的盘？")
+  // Real physical drives / local folders only compare against real saved baselines (never fabricated growth).
   const snapshotDiff = useMemo(() => {
     if (!activeDriveRoot || isScanning) return null;
     const savedBaseline = savedSnapshotsByRoot[activeDriveRoot.path];
-    const baseline = savedBaseline ?? createDemoBaselineSnapshot(activeDriveRoot);
-    return diffScanSnapshots(activeDriveRoot, baseline);
-  }, [activeDriveRoot, isScanning, savedSnapshotsByRoot]);
+    if (savedBaseline) {
+      return diffScanSnapshots(activeDriveRoot, savedBaseline);
+    }
+    if (targetValue.startsWith('preset:')) {
+      return diffScanSnapshots(
+        activeDriveRoot,
+        createDemoBaselineSnapshot(activeDriveRoot)
+      );
+    }
+    return null;
+  }, [activeDriveRoot, isScanning, savedSnapshotsByRoot, targetValue]);
 
   const activeDeltaByPath = useMemo(() => {
     if (!snapshotDiffActive || !snapshotDiff) return null;
@@ -752,7 +783,7 @@ export default function App() {
     showToast(`已将当前「${activeDriveRoot.name}」保存为新基准快照`);
   }, [activeDriveRoot, showToast]);
 
-  // In Tauri desktop mode, query full-depth Rust Arena for LargestFilesView (and active filter queries)
+  // In Tauri desktop mode, query full-depth Rust Arena for LargestFilesView (and exact extension summary)
   useEffect(() => {
     if (
       !isNative ||
@@ -765,12 +796,13 @@ export default function App() {
       targetValue.startsWith('preset:')
     ) {
       setNativeListFiles(null);
+      setNativeExtensionSummary(null);
       return;
     }
 
     let cancelled = false;
     const trimmedFilter = deferredFilterQuery.trim();
-    const request = trimmedFilter
+    const filesRequest = trimmedFilter
       ? queryNativeArenaFiles(
           activeDriveRoot.path,
           viewRoot.path,
@@ -779,15 +811,15 @@ export default function App() {
         )
       : getNativeLargestFiles(activeDriveRoot.path, viewRoot.path, 500);
 
-    void request
-      .then((files) => {
-        if (!cancelled) {
-          setNativeListFiles(files);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setNativeListFiles(null);
-      });
+    const extRequest = trimmedFilter
+      ? Promise.resolve(null)
+      : getNativeExtensionSummary(activeDriveRoot.path, viewRoot.path, 120);
+
+    void Promise.allSettled([filesRequest, extRequest]).then(([filesRes, extRes]) => {
+      if (cancelled) return;
+      setNativeListFiles(filesRes.status === 'fulfilled' ? filesRes.value : null);
+      setNativeExtensionSummary(extRes.status === 'fulfilled' ? extRes.value : null);
+    });
 
     return () => {
       cancelled = true;
@@ -1347,6 +1379,26 @@ export default function App() {
     [targetValue]
   );
 
+  const insertArchivedNodeIntoClientState = useCallback(
+    (parentPath: string, archiveNode: DiskNode) => {
+      const upsert = (tree: DiskNode) =>
+        upsertChildNodeByParentPath(tree, parentPath, archiveNode);
+
+      if (targetValue === 'preset:macos') {
+        setMacosRoot(upsert);
+      } else if (targetValue === 'preset:windows') {
+        setWindowsRoot(upsert);
+      } else if (targetValue && targetValue !== 'overview') {
+        setScannedTreeMap((prev) => {
+          const cur = prev[targetValue];
+          if (!cur) return prev;
+          return { ...prev, [targetValue]: upsert(cur) };
+        });
+      }
+    },
+    [targetValue]
+  );
+
   const handleMoveToTrash = useCallback(
     async (node: DiskNode) => {
       if (isProtectedSystemPathClient(node.path)) {
@@ -1452,12 +1504,19 @@ export default function App() {
         return;
       }
       setErrorBanner(null);
+      const sepIdx = Math.max(node.path.lastIndexOf('/'), node.path.lastIndexOf('\\'));
+      const parentPath =
+        sepIdx > 0 ? node.path.slice(0, sepIdx) : (activeDriveRoot?.path ?? '/');
+
       try {
         if (isNative) {
           showToast(`正在压缩归档「${node.name}」为 .tar.gz…`);
           const res = await archiveAndCleanNativePath(node.path);
           prunePathsFromClientState([node.path]);
-          setSelectedNodeId(null);
+          if (res.archiveNode) {
+            insertArchivedNodeIntoClientState(parentPath, res.archiveNode);
+          }
+          setSelectedNodeId(res.archiveNode?.id ?? null);
           recordFreedEntries([
             {
               name: `${node.name} → .tar.gz`,
@@ -1471,25 +1530,45 @@ export default function App() {
           );
         } else {
           const estimatedSaved = Math.round(node.size * 0.62);
+          const archiveBytes = Math.max(1024, node.size - estimatedSaved);
+          const archiveNode: DiskNode = {
+            id: `archive-${Date.now()}-${node.id}`,
+            name: `${node.name}.tar.gz`,
+            path: `${node.path}.tar.gz`,
+            size: archiveBytes,
+            isDir: false,
+            category: 'archive',
+            extension: 'gz',
+            modifiedDaysAgo: 0,
+            fileCount: 1,
+          };
           prunePathsFromClientState([node.path]);
-          setSelectedNodeId(null);
+          insertArchivedNodeIntoClientState(parentPath, archiveNode);
+          setSelectedNodeId(archiveNode.id);
           recordFreedEntries([
             {
               name: `${node.name} → .tar.gz`,
-              path: `${node.path}.tar.gz`,
+              path: archiveNode.path,
               bytes: estimatedSaved,
               action: 'archive',
             },
           ]);
           showToast(
-            `已模拟归档「${node.name}.tar.gz」并释放原项（净省约 ${formatBytes(estimatedSaved)}）`
+            `已模拟归档「${archiveNode.name}」并释放原项（净省约 ${formatBytes(estimatedSaved)}）`
           );
         }
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : String(err));
       }
     },
-    [isNative, prunePathsFromClientState, recordFreedEntries, showToast]
+    [
+      activeDriveRoot?.path,
+      insertArchivedNodeIntoClientState,
+      isNative,
+      prunePathsFromClientState,
+      recordFreedEntries,
+      showToast,
+    ]
   );
 
   const handleRescanSubtree = useCallback(
@@ -1504,7 +1583,8 @@ export default function App() {
         const fresh = await rescanNativeSubtree(
           node.path,
           skipDevCaches,
-          customSkipNames
+          customSkipNames,
+          activeDriveRoot.path
         );
         if (fresh) {
           setScannedTreeMap((prev) => {
@@ -1525,7 +1605,6 @@ export default function App() {
       activeDriveRoot,
       customSkipNames,
       isNative,
-      maxDepth,
       showToast,
       skipDevCaches,
       targetValue,
@@ -1597,11 +1676,70 @@ export default function App() {
         setDuplicateGroups(findDuplicateGroupsInTree(sourceRoot));
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('DUP_SCAN_CANCELLED')) {
+        showToast('已取消重复文件扫描');
+      } else {
+        setErrorBanner(msg);
+      }
     } finally {
       setIsLoadingDuplicates(false);
     }
-  }, [isNative, resolveCleanupSourceRoot, resolveNativeCleanupTargetPath]);
+  }, [isNative, resolveCleanupSourceRoot, resolveNativeCleanupTargetPath, showToast]);
+
+  const handleCancelDuplicates = useCallback(() => {
+    if (isNative) {
+      void cancelNativeDuplicateScan();
+    }
+    setIsLoadingDuplicates(false);
+    showToast('正在中止重复文件扫描…');
+  }, [isNative, showToast]);
+
+  const handleExportListReport = useCallback(
+    (
+      format: 'csv' | 'markdown',
+      mode: 'files' | 'extensions',
+      files: DiskNode[],
+      extensions: ExtensionSummaryItem[]
+    ) => {
+      if (!viewRoot) return;
+      const safeName =
+        viewRoot.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_').slice(0, 32) || 'disk';
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      if (format === 'csv') {
+        const isExt = mode === 'extensions';
+        const content = isExt
+          ? buildExtensionSummaryCsv(extensions, viewRoot.path)
+          : buildLargestFilesCsv(files, viewRoot.path, viewRoot.size);
+        const filename = isExt
+          ? `TinyDisk_扩展名统计_${safeName}_${stamp}.csv`
+          : `TinyDisk_大文件明细_${safeName}_${stamp}.csv`;
+        downloadTextReport(content, filename, 'text/csv;charset=utf-8');
+        showToast(`已导出分析报表：${filename}`);
+      } else {
+        const content = buildDiskSummaryMarkdown(
+          viewRoot.path,
+          viewRoot.size,
+          viewRoot.fileCount,
+          files,
+          extensions
+        );
+        const filename = `TinyDisk_空间分析报告_${safeName}_${stamp}.md`;
+        downloadTextReport(content, filename, 'text/markdown;charset=utf-8');
+        showToast(`已导出 Markdown 报告：${filename}`);
+      }
+    },
+    [showToast, viewRoot]
+  );
+
+  const handleExportCleanupCsv = useCallback(() => {
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const label = activeDriveRoot?.name || targetValue || '当前磁盘';
+    const filename = `TinyDisk_空间体检清单_${stamp}.csv`;
+    const content = buildCleanupItemsCsv(devCacheItems, label);
+    downloadTextReport(content, filename, 'text/csv;charset=utf-8');
+    showToast(`已导出空间体检清单：${filename}`);
+  }, [activeDriveRoot?.name, devCacheItems, showToast, targetValue]);
 
   const handleOpenDevCacheModal = useCallback(() => {
     setShowDevCacheModal(true);
@@ -1823,6 +1961,40 @@ export default function App() {
   const isOverview = !targetValue || targetValue === 'overview';
   const currentDeniedCount =
     !isOverview && targetValue ? permissionDeniedByTarget[targetValue] ?? 0 : 0;
+  const activeDiskOverviewMeta = useMemo(
+    () => overviewDisks.find((d) => d.id === targetValue) ?? null,
+    [overviewDisks, targetValue]
+  );
+  const unaccountedSpaceInfo = useMemo(() => {
+    if (
+      isOverview ||
+      isScanning ||
+      !activeDriveRoot ||
+      !viewRoot ||
+      viewRoot.path !== activeDriveRoot.path ||
+      filterQuery.trim().length > 0 ||
+      !activeDiskOverviewMeta ||
+      activeDiskOverviewMeta.excludeFromTotal
+    ) {
+      return null;
+    }
+    const gap = activeDiskOverviewMeta.usedBytes - activeDriveRoot.size;
+    if (gap < 1024 ** 3 || gap / Math.max(1, activeDiskOverviewMeta.usedBytes) < 0.03) {
+      return null;
+    }
+    return {
+      gapBytes: gap,
+      osUsedBytes: activeDiskOverviewMeta.usedBytes,
+      scannedBytes: activeDriveRoot.size,
+    };
+  }, [
+    activeDiskOverviewMeta,
+    activeDriveRoot,
+    filterQuery,
+    isOverview,
+    isScanning,
+    viewRoot,
+  ]);
   const devCacheTargetLabel = !isOverview
     ? activeDriveRoot?.name || targetValue
     : overviewDisks.find((d) => d.id === selectedOverviewDiskId)?.name ||
@@ -2015,6 +2187,7 @@ export default function App() {
           <LargestFilesView
             viewRoot={viewRoot}
             externalFiles={nativeListFiles}
+            nativeExtensionSummary={nativeExtensionSummary}
             isNativeTauri={isNative}
             onLocateInTreemap={handleLocateInTreemap}
             onOpenItem={handleOpenItem}
@@ -2023,6 +2196,7 @@ export default function App() {
             onBatchMoveToTrash={handleBatchMoveToTrash}
             onBatchPermanentDelete={handleBatchPermanentDelete}
             onFilterExtension={handleFilterExtension}
+            onExportReport={handleExportListReport}
             onContextMenuNode={(e, node) => handleOpenContextMenu(e, node, true)}
           />
         )}
@@ -2058,14 +2232,44 @@ export default function App() {
                 ? `${viewRoot.path}${filterQuery.trim() ? ` · 过滤: ${filterQuery.trim()}` : ''}`
                 : `正在检索 ${targetValue}…`}
           </span>
-          {currentDeniedCount > 0 && (
-            <span
-              title="部分受系统保护的目录因缺少权限被跳过，macOS 可在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权 TinyDisk"
-              className="shrink-0 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px]"
+          {unaccountedSpaceInfo && (
+            <button
+              type="button"
+              data-testid="unaccounted-space-chip"
+              onClick={() =>
+                showToast(
+                  `系统卷已用 ${formatBytes(unaccountedSpaceInfo.osUsedBytes)}，当前已统计 ${formatBytes(unaccountedSpaceInfo.scannedBytes)}；差额 ${formatBytes(unaccountedSpaceInfo.gapBytes)} 主要为跳过的开发缓存、APFS 快照或受保护系统目录`
+                )
+              }
+              title={`系统卷已用 ${formatBytes(unaccountedSpaceInfo.osUsedBytes)}，当前树图已统计 ${formatBytes(unaccountedSpaceInfo.scannedBytes)}；差额主要来自已跳过的开发缓存、受保护系统目录、APFS 本地快照或休眠交换文件。`}
+              className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200/80 dark:bg-[#232938] dark:hover:bg-[#2C3346] text-slate-600 dark:text-slate-300 text-[10px] font-sans cursor-pointer transition-colors"
             >
-              跳过 {currentDeniedCount.toLocaleString()} 个无权限目录
-            </span>
+              <Info className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+              <span>未计入 ~{formatBytes(unaccountedSpaceInfo.gapBytes, 1)}</span>
+            </button>
           )}
+          {currentDeniedCount > 0 &&
+            (isNative ? (
+              <button
+                type="button"
+                data-testid="permission-denied-btn"
+                onClick={() => {
+                  void openFullDiskAccessSettings();
+                  showToast('正在打开系统「完全磁盘访问权限」设置页…');
+                }}
+                title="点击打开系统隐私设置，授予 TinyDisk「完全磁盘访问权限」后可扫描全部受保护目录"
+                className="shrink-0 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 text-[10px] font-sans cursor-pointer transition-colors"
+              >
+                跳过 {currentDeniedCount.toLocaleString()} 个无权限目录 · 前往授权
+              </button>
+            ) : (
+              <span
+                title="部分受系统保护的目录因缺少权限被跳过"
+                className="shrink-0 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-sans"
+              >
+                跳过 {currentDeniedCount.toLocaleString()} 个无权限目录
+              </span>
+            ))}
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
@@ -2234,6 +2438,8 @@ export default function App() {
         onClose={() => setShowDevCacheModal(false)}
         onRefresh={() => void loadDevCaches()}
         onScanDuplicates={() => void handleScanDuplicates()}
+        onCancelDuplicates={handleCancelDuplicates}
+        onExportCleanupCsv={handleExportCleanupCsv}
         onRevealPath={(path, name) => void handleRevealPath(path, name)}
         onCleanPaths={handleCleanDevCaches}
         onUpdateSkipNames={(nextNames) => {

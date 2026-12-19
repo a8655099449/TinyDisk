@@ -163,6 +163,9 @@ jobs:
           echo "DMGBUILD_BIN=/tmp/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
           echo "DMGBUILD_PYTHON=/tmp/dmgbuild-venv/bin/python3" >> "$GITHUB_ENV"
 
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build and package TinyDisk desktop artifacts
         env:
           VITE_GITHUB_REPO: ${{ github.repository }}

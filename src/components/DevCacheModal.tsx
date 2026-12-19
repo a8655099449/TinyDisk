@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckSquare,
   Copy,
+  Download,
   FolderMinus,
   FolderSearch,
   Loader2,
@@ -39,6 +40,8 @@ interface DevCacheModalProps {
   onClose: () => void;
   onRefresh: () => void;
   onScanDuplicates?: () => void;
+  onCancelDuplicates?: () => void;
+  onExportCleanupCsv?: () => void;
   onRevealPath: (path: string, name: string) => void;
   onCleanPaths: (paths: string[], estimatedBytes: number) => Promise<void>;
   onUpdateSkipNames: (nextNames: string[]) => void;
@@ -57,6 +60,8 @@ export const DevCacheModal: React.FC<DevCacheModalProps> = ({
   onClose,
   onRefresh,
   onScanDuplicates,
+  onCancelDuplicates,
+  onExportCleanupCsv,
   onRevealPath,
   onCleanPaths,
   onUpdateSkipNames,
@@ -200,6 +205,19 @@ export const DevCacheModal: React.FC<DevCacheModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onExportCleanupCsv && (
+              <button
+                type="button"
+                data-testid="export-cleanup-csv-btn"
+                disabled={items.length === 0 && duplicateGroups.length === 0 && emptyDirs.length === 0}
+                onClick={onExportCleanupCsv}
+                title="导出当前体检清单为 CSV 报表"
+                className="inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#2E3546] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836] disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>导出清单</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowSkipEditor((v) => !v)}
@@ -486,9 +504,19 @@ export const DevCacheModal: React.FC<DevCacheModalProps> = ({
 
           {activeTab === 'duplicates' && (
             isLoadingDuplicates ? (
-              <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="py-16 flex flex-col items-center justify-center gap-3 text-xs text-slate-500 dark:text-slate-400">
                 <Loader2 className="w-5 h-5 animate-spin text-indigo-500" aria-hidden="true" />
-                <span>Rust 引擎正在执行三阶段指纹校验（体积分组 → 头尾 4KB → SHA-256）…</span>
+                <span>Rust 引擎正在多线程并行执行三阶段指纹校验（体积分组 → 头尾 4KB → SHA-256）…</span>
+                {onCancelDuplicates && (
+                  <button
+                    type="button"
+                    data-testid="cancel-duplicates-btn"
+                    onClick={onCancelDuplicates}
+                    className="mt-1 px-3 py-1 rounded-md border border-slate-200 dark:border-[#323A4C] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232836] font-medium cursor-pointer"
+                  >
+                    取消重复文件扫描
+                  </button>
+                )}
               </div>
             ) : duplicateGroups.length === 0 ? (
               <div className="py-16 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">

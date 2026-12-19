@@ -593,66 +593,91 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
                   </span>
                 </button>
 
-                {showDiffPopover && snapshotDiffActive && snapshotDiff && (
+                {showDiffPopover && snapshotDiffActive && (
                   <div
                     data-testid="snapshot-diff-popover"
                     className="absolute right-0 top-9 z-40 w-80 rounded-xl border border-slate-200 dark:border-[#2F374A] bg-white dark:bg-[#181C26] shadow-2xl p-3 text-xs"
                   >
-                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-[#252C3C]">
-                      <div>
-                        <div className="font-semibold text-slate-900 dark:text-white">
-                          空间增量排行（对比 {snapshotDiff.baselineLabel}）
-                        </div>
-                        <div className="text-[11px] font-mono text-rose-600 dark:text-rose-400 mt-0.5">
-                          净增长{' '}
-                          {snapshotDiff.totalDeltaBytes >= 0
-                            ? `+${formatBytes(snapshotDiff.totalDeltaBytes)}`
-                            : formatBytes(Math.abs(snapshotDiff.totalDeltaBytes))}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowDiffPopover(false);
-                          onToggleSnapshotDiff();
-                        }}
-                        className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-[#252C3D] cursor-pointer"
-                      >
-                        关闭对比
-                      </button>
-                    </div>
-
-                    <div className="mt-2 max-h-60 overflow-y-auto space-y-1">
-                      {snapshotDiff.topGainers.length === 0 ? (
-                        <div className="py-4 text-center text-slate-400">
-                          相较基准快照暂无明显体积增长。
-                        </div>
-                      ) : (
-                        snapshotDiff.topGainers.map((g) => (
+                    {snapshotDiff ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-[#252C3C]">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              空间增量排行（对比 {snapshotDiff.baselineLabel}）
+                            </div>
+                            <div className="text-[11px] font-mono text-rose-600 dark:text-rose-400 mt-0.5">
+                              净增长{' '}
+                              {snapshotDiff.totalDeltaBytes >= 0
+                                ? `+${formatBytes(snapshotDiff.totalDeltaBytes)}`
+                                : `-${formatBytes(Math.abs(snapshotDiff.totalDeltaBytes))}`}
+                            </div>
+                          </div>
                           <button
-                            key={g.path}
                             type="button"
                             onClick={() => {
-                              onNavigatePathDirect?.(g.path);
                               setShowDiffPopover(false);
+                              onToggleSnapshotDiff();
                             }}
-                            className="w-full text-left px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-[#222838] flex items-center justify-between gap-2 cursor-pointer"
+                            className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-[#252C3D] cursor-pointer"
                           >
-                            <div className="min-w-0">
-                              <div className="font-medium text-slate-800 dark:text-slate-100 truncate">
-                                {g.name}
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-400 truncate">
-                                {g.path}
-                              </div>
-                            </div>
-                            <span className="font-mono font-semibold text-rose-600 dark:text-rose-400 shrink-0">
-                              +{formatBytes(g.deltaBytes)}
-                            </span>
+                            关闭对比
                           </button>
-                        ))
-                      )}
-                    </div>
+                        </div>
+
+                        <div className="mt-2 max-h-60 overflow-y-auto space-y-1">
+                          {snapshotDiff.topGainers.length === 0 ? (
+                            <div className="py-4 text-center text-slate-400">
+                              相较基准快照暂无明显体积增长。
+                            </div>
+                          ) : (
+                            snapshotDiff.topGainers.map((g) => (
+                              <button
+                                key={g.path}
+                                type="button"
+                                onClick={() => {
+                                  onNavigatePathDirect?.(g.path);
+                                  setShowDiffPopover(false);
+                                }}
+                                className="w-full text-left px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-[#222838] flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                                    {g.name}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-slate-400 truncate">
+                                    {g.path}
+                                  </div>
+                                </div>
+                                <span className="font-mono font-semibold text-rose-600 dark:text-rose-400 shrink-0">
+                                  +{formatBytes(g.deltaBytes)}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            已记录首次扫描基准
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowDiffPopover(false);
+                              onToggleSnapshotDiff();
+                            }}
+                            className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-[#252C3D] cursor-pointer"
+                          >
+                            关闭
+                          </button>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          真实磁盘不会展示伪造增长数据。本次扫描已自动存为基准快照，下次重新扫描此目录或更新基准后即可精准定位空间暴涨项。
+                        </p>
+                      </div>
+                    )}
 
                     {onSaveSnapshotNow && (
                       <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-[#252C3C] flex justify-end">

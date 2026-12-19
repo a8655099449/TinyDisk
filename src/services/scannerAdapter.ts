@@ -3,6 +3,7 @@ import {
   DiskNode,
   DuplicateGroup,
   EmptyDirItem,
+  ExtensionSummaryItem,
   ScanProgressPayload,
   SerializedFilterRule,
   VolumeInfo,
@@ -162,6 +163,19 @@ export async function getNativeLargestFiles(
   });
 }
 
+export async function getNativeExtensionSummary(
+  rootPath: string,
+  scopePath: string,
+  limit = 120
+): Promise<ExtensionSummaryItem[] | null> {
+  if (!isTauriDesktop()) return null;
+  return tauriInvoke<ExtensionSummaryItem[] | null>('get_extension_summary', {
+    rootPath,
+    scopePath,
+    limit,
+  });
+}
+
 export async function queryNativeArenaFiles(
   rootPath: string,
   scopePath: string,
@@ -227,6 +241,16 @@ export async function findNativeDuplicateFiles(
   });
 }
 
+export async function cancelNativeDuplicateScan(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await tauriInvoke<void>('cancel_duplicate_scan');
+}
+
+export async function openFullDiskAccessSettings(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await tauriInvoke<void>('open_full_disk_access_settings');
+}
+
 export async function listNativeEmptyDirs(
   rootPath: string,
   limit = 200
@@ -250,6 +274,7 @@ export interface NativeArchiveResult {
   archiveBytes: number;
   originalBytes: number;
   savedBytes: number;
+  archiveNode?: DiskNode;
 }
 
 export async function archiveAndCleanNativePath(
@@ -261,10 +286,12 @@ export async function archiveAndCleanNativePath(
 export async function rescanNativeSubtree(
   targetPath: string,
   skipDevCaches = true,
-  customSkipNames?: string[]
+  customSkipNames?: string[],
+  rootPath?: string
 ): Promise<DiskNode | null> {
   if (!isTauriDesktop()) return null;
   return tauriInvoke<DiskNode>('rescan_subtree', {
+    rootPath: rootPath || undefined,
     targetPath,
     skipDevCaches,
     customSkipNames:

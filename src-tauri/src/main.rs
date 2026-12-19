@@ -26,9 +26,20 @@ const SNAPSHOT_MAX_CHILDREN: usize = 40;
 /// Maximum skipped cache directory paths retained for dev cache cleanup inspection.
 const MAX_SKIPPED_CACHE_PATHS: usize = 400;
 
+/// Maximum number of recently scanned drives retained simultaneously in RAM Arena LRU cache.
+const MAX_CACHED_ARENAS: usize = 3;
+
 pub struct ScanCancelState(Mutex<Arc<AtomicBool>>);
 
 impl Default for ScanCancelState {
+    fn default() -> Self {
+        Self(Mutex::new(Arc::new(AtomicBool::new(false))))
+    }
+}
+
+pub struct DupCancelState(Mutex<Arc<AtomicBool>>);
+
+impl Default for DupCancelState {
     fn default() -> Self {
         Self(Mutex::new(Arc::new(AtomicBool::new(false))))
     }
@@ -63,6 +74,13 @@ impl Ord for GlobalFileRecord {
     }
 }
 
+#[derive(Clone)]
+struct ExtStatAcc {
+    file_count: u64,
+    total_bytes: u64,
+    largest_file: GlobalFileRecord,
+}
+
 struct CachedScanArena {
     root_path: String,
     now_secs: u64,
@@ -70,13 +88,42 @@ struct CachedScanArena {
     dir_id_by_path: HashMap<PathBuf, usize>,
     global_top_files: Vec<GlobalFileRecord>,
     skipped_cache_paths: Vec<PathBuf>,
+    ext_stats: HashMap<String, ExtStatAcc>,
 }
 
-pub struct ArenaCacheState(Mutex<Option<CachedScanArena>>);
+/// Bounded multi-drive LRU cache so switching between recently scanned volumes keeps <1ms drill-down.
+pub struct ArenaCacheState(Mutex<Vec<CachedScanArena>>);
 
 impl Default for ArenaCacheState {
     fn default() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(Vec::new()))
+    }
+}
+
+fn normalize_root_key(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn find_arena_index(arenas: &[CachedScanArena], root_path: &str) -> Option<usize> {
+    let key = normalize_root_key(root_path);
+    arenas
+        .iter()
+        .position(|a| normalize_root_key(&a.root_path) == key)
+}
+
+fn upsert_arena_lru(arenas: &mut Vec<CachedScanArena>, entry: CachedScanArena) {
+    if let Some(idx) = find_arena_index(arenas, &entry.root_path) {
+        arenas.remove(idx);
+    }
+    arenas.push(entry);
+    while arenas.len() > MAX_CACHED_ARENAS {
+        arenas.remove(0);
     }
 }
 
@@ -173,6 +220,20 @@ pub struct ArchiveResult {
     pub archive_bytes: u64,
     pub original_bytes: u64,
     pub saved_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_node: Option<DiskNode>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionSummaryItem {
+    pub extension: String,
+    pub label: String,
+    pub category: String,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub percent_of_view: f64,
+    pub largest_file: DiskNode,
 }
 
 #[derive(Deserialize, Clone)]
@@ -327,6 +388,23 @@ fn is_skippable_dir(name: &str, custom_skip_set: Option<&HashSet<String>>) -> bo
     is_default_skippable_fragment_dir(name)
 }
 
+fn is_cleanable_space_blackhole_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "com.docker.docker"
+            | "com.tencent.xinwechat"
+            | "wechat files"
+            | "ios devicesupport"
+            | "coresimulator"
+            | "softwaredistribution"
+            | "dxcache"
+            | "glcache"
+            | "caches"
+            | "temp"
+            | "deriveddata"
+    )
+}
+
 fn is_cleanable_dev_cache_name(name: &str, custom_skip_set: Option<&HashSet<String>>) -> bool {
     let lower = name.to_ascii_lowercase();
     if matches!(
@@ -334,6 +412,9 @@ fn is_cleanable_dev_cache_name(name: &str, custom_skip_set: Option<&HashSet<Stri
         ".git" | "winsxs" | "$recycle.bin" | "system volume information"
     ) {
         return false;
+    }
+    if is_cleanable_space_blackhole_name(&lower) {
+        return true;
     }
     if let Some(set) = custom_skip_set {
         return set.contains(&lower);
@@ -361,9 +442,54 @@ fn is_cleanable_dev_cache_name(name: &str, custom_skip_set: Option<&HashSet<Stri
             | ".mypy_cache"
             | ".pytest_cache"
             | "pods"
-            | "deriveddata"
             | "target"
     )
+}
+
+fn well_known_platform_blackhole_paths(root_path: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let root_norm = normalize_root_key(&root_path.to_string_lossy());
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join("Library/Developer/Xcode/DerivedData"));
+            candidates.push(h.join("Library/Developer/Xcode/iOS DeviceSupport"));
+            candidates.push(h.join("Library/Developer/CoreSimulator"));
+            candidates.push(h.join("Library/Containers/com.docker.docker"));
+            candidates.push(h.join("Library/Containers/com.tencent.xinWeChat"));
+            candidates.push(h.join("Library/Caches"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(PathBuf::from(r"C:\Windows\SoftwareDistribution\Download"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            candidates.push(l.join("Temp"));
+            candidates.push(l.join(r"NVIDIA\DXCache"));
+            candidates.push(l.join(r"Docker\wsl"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            candidates.push(p.join(r"Documents\WeChat Files"));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|p| {
+            if !p.exists() || !p.is_dir() {
+                return false;
+            }
+            let norm = normalize_root_key(&p.to_string_lossy());
+            root_norm == "/"
+                || norm == root_norm
+                || norm.starts_with(&format!("{}/", root_norm))
+        })
+        .collect()
 }
 
 /// Hard safety guard blocking trash operations on volume roots and critical OS system directories.
@@ -1259,6 +1385,13 @@ fn cancel_scan(cancel_state: tauri::State<'_, ScanCancelState>) {
 }
 
 #[tauri::command]
+fn cancel_duplicate_scan(dup_cancel: tauri::State<'_, DupCancelState>) {
+    if let Ok(guard) = dup_cancel.0.lock() {
+        guard.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
 fn get_subtree_at_path(
     arena_cache: tauri::State<'_, ArenaCacheState>,
     root_path: String,
@@ -1266,12 +1399,10 @@ fn get_subtree_at_path(
     max_tree_depth: Option<usize>,
 ) -> Result<Option<DiskNode>, String> {
     let guard = arena_cache.0.lock().map_err(|e| e.to_string())?;
-    let Some(cached) = guard.as_ref() else {
+    let Some(idx) = find_arena_index(&guard, &root_path) else {
         return Ok(None);
     };
-    if cached.root_path != root_path {
-        return Ok(None);
-    }
+    let cached = &guard[idx];
 
     let target_buf = PathBuf::from(&target_path);
     let Some(&dir_id) = cached.dir_id_by_path.get(&target_buf) else {
@@ -1302,12 +1433,10 @@ fn get_largest_files(
     limit: Option<usize>,
 ) -> Result<Option<Vec<DiskNode>>, String> {
     let guard = arena_cache.0.lock().map_err(|e| e.to_string())?;
-    let Some(cached) = guard.as_ref() else {
+    let Some(idx) = find_arena_index(&guard, &root_path) else {
         return Ok(None);
     };
-    if cached.root_path != root_path {
-        return Ok(None);
-    }
+    let cached = &guard[idx];
 
     let max_items = limit.unwrap_or(MAX_GLOBAL_TOP_FILES).clamp(1, 1000);
     let scope_norm = scope_path.replace('\\', "/");
@@ -1367,6 +1496,142 @@ fn get_largest_files(
 }
 
 #[tauri::command]
+fn get_extension_summary(
+    arena_cache: tauri::State<'_, ArenaCacheState>,
+    root_path: String,
+    scope_path: String,
+    limit: Option<usize>,
+) -> Result<Option<Vec<ExtensionSummaryItem>>, String> {
+    let guard = arena_cache.0.lock().map_err(|e| e.to_string())?;
+    let Some(idx) = find_arena_index(&guard, &root_path) else {
+        return Ok(None);
+    };
+    let cached = &guard[idx];
+    let max_items = limit.unwrap_or(100).clamp(1, 300);
+
+    let is_root_scope = normalize_root_key(&scope_path) == normalize_root_key(&root_path);
+    if is_root_scope && !cached.ext_stats.is_empty() {
+        let total_view = cached.arena.first().map(|n| n.total_size).unwrap_or(1).max(1);
+        let mut items: Vec<ExtensionSummaryItem> = cached
+            .ext_stats
+            .iter()
+            .filter(|(_, acc)| acc.total_bytes > 0)
+            .enumerate()
+            .map(|(i, (ext, acc))| {
+                let label = if ext.is_empty() {
+                    "(无后缀)".to_string()
+                } else {
+                    format!(".{}", ext)
+                };
+                ExtensionSummaryItem {
+                    extension: ext.clone(),
+                    label,
+                    category: classify_ext(ext).to_string(),
+                    file_count: acc.file_count,
+                    total_bytes: acc.total_bytes,
+                    percent_of_view: ((acc.total_bytes as f64 / total_view as f64) * 100.0)
+                        .min(100.0),
+                    largest_file: make_file_disk_node(
+                        format!("ext-lf-{}", i + 1),
+                        acc.largest_file.file_name.clone(),
+                        &acc.largest_file.path,
+                        acc.largest_file.size,
+                        acc.largest_file.modified_secs,
+                        cached.now_secs,
+                    ),
+                }
+            })
+            .collect();
+        items.sort_unstable_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+        items.truncate(max_items);
+        return Ok(Some(items));
+    }
+
+    // Subdirectory scope: aggregate from cached subtree arena nodes
+    let scope_buf = PathBuf::from(&scope_path);
+    let Some(&start_id) = cached.dir_id_by_path.get(&scope_buf) else {
+        return Ok(None);
+    };
+    if cached.arena[start_id].deleted {
+        return Ok(Some(Vec::new()));
+    }
+
+    let total_view = cached.arena[start_id].total_size.max(1);
+    let mut map: HashMap<String, ExtStatAcc> = HashMap::new();
+    let mut stack = vec![start_id];
+    while let Some(id) = stack.pop() {
+        let dnode = &cached.arena[id];
+        if dnode.deleted {
+            continue;
+        }
+        for f in dnode.top_files.iter() {
+            let fname = f.file_name.to_string_lossy().into_owned();
+            let ext = Path::new(&fname)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let file_path = dnode.path.join(&f.file_name);
+            map.entry(ext)
+                .and_modify(|acc| {
+                    acc.file_count = acc.file_count.saturating_add(1);
+                    acc.total_bytes = acc.total_bytes.saturating_add(f.size);
+                    if f.size > acc.largest_file.size {
+                        acc.largest_file = GlobalFileRecord {
+                            size: f.size,
+                            modified_secs: f.modified_secs,
+                            path: file_path.clone(),
+                            file_name: fname.clone(),
+                        };
+                    }
+                })
+                .or_insert_with(|| ExtStatAcc {
+                    file_count: 1,
+                    total_bytes: f.size,
+                    largest_file: GlobalFileRecord {
+                        size: f.size,
+                        modified_secs: f.modified_secs,
+                        path: file_path,
+                        file_name: fname,
+                    },
+                });
+        }
+        stack.extend(dnode.child_dirs.iter().copied());
+    }
+
+    let mut items: Vec<ExtensionSummaryItem> = map
+        .into_iter()
+        .enumerate()
+        .map(|(i, (ext, acc))| {
+            let label = if ext.is_empty() {
+                "(无后缀)".to_string()
+            } else {
+                format!(".{}", ext)
+            };
+            ExtensionSummaryItem {
+                category: classify_ext(&ext).to_string(),
+                extension: ext,
+                label,
+                file_count: acc.file_count,
+                total_bytes: acc.total_bytes,
+                percent_of_view: ((acc.total_bytes as f64 / total_view as f64) * 100.0).min(100.0),
+                largest_file: make_file_disk_node(
+                    format!("sub-ext-lf-{}", i + 1),
+                    acc.largest_file.file_name,
+                    &acc.largest_file.path,
+                    acc.largest_file.size,
+                    acc.largest_file.modified_secs,
+                    cached.now_secs,
+                ),
+            }
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    items.truncate(max_items);
+    Ok(Some(items))
+}
+
+#[tauri::command]
 fn query_arena_files(
     arena_cache: tauri::State<'_, ArenaCacheState>,
     root_path: String,
@@ -1375,12 +1640,10 @@ fn query_arena_files(
     limit: Option<usize>,
 ) -> Result<Option<Vec<DiskNode>>, String> {
     let guard = arena_cache.0.lock().map_err(|e| e.to_string())?;
-    let Some(cached) = guard.as_ref() else {
+    let Some(idx) = find_arena_index(&guard, &root_path) else {
         return Ok(None);
     };
-    if cached.root_path != root_path {
-        return Ok(None);
-    }
+    let cached = &guard[idx];
 
     let scope_buf = PathBuf::from(&scope_path);
     let start_id = cached
@@ -1436,12 +1699,8 @@ async fn scan_dev_caches(
     // Reuse already discovered skipped cache directories from Arena if target matches
     let seed_paths: Vec<PathBuf> = {
         let guard = arena_cache.0.lock().map_err(|e| e.to_string())?;
-        if let Some(cached) = guard.as_ref() {
-            if cached.root_path == target_path && !cached.skipped_cache_paths.is_empty() {
-                cached.skipped_cache_paths.clone()
-            } else {
-                Vec::new()
-            }
+        if let Some(idx) = find_arena_index(&guard, &target_path) {
+            guard[idx].skipped_cache_paths.clone()
         } else {
             Vec::new()
         }
@@ -1466,20 +1725,34 @@ async fn scan_dev_caches(
             return Err(format!("路径不存在或无访问权限: {}", target_path));
         }
 
-        let candidate_dirs: Vec<PathBuf> = if !seed_paths.is_empty() {
-            seed_paths
-                .into_iter()
-                .filter(|p| {
-                    p.exists()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| is_cleanable_dev_cache_name(n, custom_set.as_ref()))
-                            .unwrap_or(false)
-                })
-                .collect()
-        } else {
-            // Fast discovery pass (max depth 6) to locate top-level dev cache folders
-            let mut found = Vec::new();
+        let mut seen_candidate_keys: HashSet<String> = HashSet::new();
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+        // 1. Always probe well-known high-impact OS/app space blackholes (Docker, WeChat, Xcode, Windows Update)
+        for known in well_known_platform_blackhole_paths(&root_path) {
+            let key = normalize_root_key(&known.to_string_lossy());
+            if seen_candidate_keys.insert(key) {
+                candidate_dirs.push(known);
+            }
+        }
+
+        // 2. Include skipped dev cache dirs already recorded during main scan
+        for p in seed_paths {
+            if p.exists()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| is_cleanable_dev_cache_name(n, custom_set.as_ref()))
+                    .unwrap_or(false)
+            {
+                let key = normalize_root_key(&p.to_string_lossy());
+                if seen_candidate_keys.insert(key) {
+                    candidate_dirs.push(p);
+                }
+            }
+        }
+
+        // 3. Fast discovery pass (max depth 6) if no dev caches were seeded yet
+        if candidate_dirs.len() < 8 {
             let custom_ref = Arc::new(custom_set.clone());
             let found_mutex = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
             let found_worker = found_mutex.clone();
@@ -1487,12 +1760,28 @@ async fn scan_dev_caches(
                 .max_depth(6)
                 .skip_hidden(false)
                 .follow_links(false)
-                .process_read_dir(move |_depth, _dir_path, _state, children| {
+                .process_read_dir(move |_depth, dir_path, _state, children| {
                     children.retain_mut(|entry_res| {
                         let Ok(entry) = entry_res else { return false };
-                        if entry.depth == 0 || !entry.file_type.is_dir() || entry.file_type.is_symlink() {
+                        if entry.depth == 0
+                            || !entry.file_type.is_dir()
+                            || entry.file_type.is_symlink()
+                        {
                             return false;
                         }
+                        #[cfg(target_os = "macos")]
+                        if dir_path == Path::new("/System/Volumes")
+                            || (dir_path == Path::new("/")
+                                && matches!(
+                                    entry.file_name.to_str().unwrap_or(""),
+                                    "dev" | "net" | "Volumes"
+                                ))
+                        {
+                            entry.read_children_path = None;
+                            return false;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = dir_path;
                         if let Some(name) = entry.file_name.to_str() {
                             if is_cleanable_dev_cache_name(name, custom_ref.as_ref().as_ref()) {
                                 if let Some(p) = entry.read_children_path.take() {
@@ -1510,10 +1799,14 @@ async fn scan_dev_caches(
                 });
             for _ in walker {}
             if let Ok(g) = found_mutex.lock() {
-                found.extend(g.iter().cloned());
+                for p in g.iter() {
+                    let key = normalize_root_key(&p.to_string_lossy());
+                    if seen_candidate_keys.insert(key) {
+                        candidate_dirs.push(p.clone());
+                    }
+                }
             }
-            found
-        };
+        }
 
         let mut results: Vec<DevCacheItem> = Vec::with_capacity(candidate_dirs.len());
         for (idx, cache_dir) in candidate_dirs.into_iter().take(120).enumerate() {
@@ -1552,22 +1845,36 @@ async fn scan_dev_caches(
                 .to_string();
             let lower = name.to_ascii_lowercase();
 
-            let (safety_tier, group_kind, description) = match lower.as_str() {
-                "com.docker.docker" | "com.tencent.xinwechat" => (
+            let (safety_tier, group_kind, description, kind_label) = match lower.as_str() {
+                "com.docker.docker" | "wsl" => (
                     "caution",
                     "app-cache",
-                    "包含容器镜像或聊天媒体数据，清理前请确认无需本地保留",
+                    "Docker / 虚拟磁盘镜像体积易膨胀，清理前请确认无需本地容器数据",
+                    "容器 / 虚拟磁盘",
                 ),
-                "ios devicesupport" | "coresimulator" | "softwaredistribution" | "temp"
-                | "caches" => (
+                "com.tencent.xinwechat" | "wechat files" => (
+                    "caution",
+                    "app-cache",
+                    "包含微信聊天图片、视频与文件缓存，建议确认已备份重要资料",
+                    "聊天媒体缓存",
+                ),
+                "ios devicesupport" | "coresimulator" => (
                     "safe",
                     "system-junk",
-                    "历史调试符号或系统/应用缓存，清理后系统会按需自动重建",
+                    "历史 iOS 调试符号或模拟器运行镜像，清理后按需自动重新下载",
+                    "Xcode 调试符号",
+                ),
+                "softwaredistribution" | "download" | "temp" | "dxcache" | "glcache" | "caches" => (
+                    "safe",
+                    "system-junk",
+                    "系统更新包、着色器缓存或临时文件，清理后系统会按需自动重建",
+                    "系统/应用缓存",
                 ),
                 _ => (
                     "safe",
                     "dev-cache",
                     "可由包管理器或构建工具自动重建的开发依赖与缓存",
+                    classify_dev_cache_kind(&lower),
                 ),
             };
 
@@ -1578,7 +1885,7 @@ async fn scan_dev_caches(
                 parent_project,
                 size: total_size,
                 file_count,
-                cache_kind: classify_dev_cache_kind(&lower).to_string(),
+                cache_kind: kind_label.to_string(),
                 safety_tier: safety_tier.to_string(),
                 group_kind: group_kind.to_string(),
                 description: description.to_string(),
@@ -1815,6 +2122,7 @@ async fn scan_directory(
         let mut last_snapshot = Instant::now();
         let mut global_heap: BinaryHeap<GlobalFileRecord> =
             BinaryHeap::with_capacity(MAX_GLOBAL_TOP_FILES + 1);
+        let mut ext_stats: HashMap<String, ExtStatAcc> = HashMap::with_capacity(128);
 
         let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
 
@@ -1881,6 +2189,38 @@ async fn scan_directory(
                     dnode.total_size = dnode.total_size.saturating_add(len);
                     dnode.total_files = dnode.total_files.saturating_add(1);
                     cursor = dnode.parent_id;
+                }
+
+                let ext_key = Path::new(&entry.file_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(acc) = ext_stats.get_mut(&ext_key) {
+                    acc.file_count = acc.file_count.saturating_add(1);
+                    acc.total_bytes = acc.total_bytes.saturating_add(len);
+                    if len > acc.largest_file.size {
+                        acc.largest_file = GlobalFileRecord {
+                            size: len,
+                            modified_secs: mod_secs,
+                            path: arena[parent_id].path.join(&entry.file_name),
+                            file_name: entry.file_name.to_string_lossy().into_owned(),
+                        };
+                    }
+                } else {
+                    ext_stats.insert(
+                        ext_key,
+                        ExtStatAcc {
+                            file_count: 1,
+                            total_bytes: len,
+                            largest_file: GlobalFileRecord {
+                                size: len,
+                                modified_secs: mod_secs,
+                                path: arena[parent_id].path.join(&entry.file_name),
+                                file_name: entry.file_name.to_string_lossy().into_owned(),
+                            },
+                        },
+                    );
                 }
 
                 // Track global Top-500 largest files across all depths
@@ -2002,6 +2342,7 @@ async fn scan_directory(
                 dir_id_by_path: path_index,
                 global_top_files,
                 skipped_cache_paths,
+                ext_stats,
             },
         ))
     })
@@ -2009,7 +2350,7 @@ async fn scan_directory(
     .map_err(|e| e.to_string())??;
 
     if let Ok(mut guard) = arena_cache.0.lock() {
-        *guard = Some(cached_arena);
+        upsert_arena_lru(&mut guard, cached_arena);
     }
 
     Ok(result_tree)
@@ -2122,23 +2463,50 @@ fn reveal_in_folder(target_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn move_to_trash(
+fn open_full_disk_access_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:storagesense"])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn move_to_trash(
     arena_cache: tauri::State<'_, ArenaCacheState>,
     target_path: String,
 ) -> Result<(), String> {
-    let target = Path::new(&target_path);
-    if is_protected_system_path(target) {
+    let target_buf = PathBuf::from(&target_path);
+    if is_protected_system_path(&target_buf) {
         return Err(format!(
             "安全保护：禁止直接删除系统关键目录或卷根目录 ({})",
             target_path
         ));
     }
 
-    trash::delete(target).map_err(|e| e.to_string())?;
+    let work_buf = target_buf.clone();
+    tauri::async_runtime::spawn_blocking(move || trash::delete(&work_buf).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
 
     if let Ok(mut guard) = arena_cache.0.lock() {
-        if let Some(cached) = guard.as_mut() {
-            prune_path_from_arena(cached, target);
+        for cached in guard.iter_mut() {
+            prune_path_from_arena(cached, &target_buf);
         }
     }
 
@@ -2146,7 +2514,7 @@ fn move_to_trash(
 }
 
 #[tauri::command]
-fn move_items_to_trash(
+async fn move_items_to_trash(
     arena_cache: tauri::State<'_, ArenaCacheState>,
     target_paths: Vec<String>,
 ) -> Result<Vec<String>, String> {
@@ -2163,23 +2531,28 @@ fn move_items_to_trash(
         }
     }
 
-    let mut deleted: Vec<String> = Vec::with_capacity(target_paths.len());
-    let mut first_error: Option<String> = None;
+    let (deleted, first_error) = tauri::async_runtime::spawn_blocking(move || {
+        let mut deleted: Vec<String> = Vec::with_capacity(target_paths.len());
+        let mut first_error: Option<String> = None;
 
-    for p in target_paths {
-        match trash::delete(&p) {
-            Ok(()) => deleted.push(p),
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("{}: {}", p, err));
+        for p in target_paths {
+            match trash::delete(&p) {
+                Ok(()) => deleted.push(p),
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(format!("{}: {}", p, err));
+                    }
                 }
             }
         }
-    }
+        (deleted, first_error)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     if !deleted.is_empty() {
         if let Ok(mut guard) = arena_cache.0.lock() {
-            if let Some(cached) = guard.as_mut() {
+            for cached in guard.iter_mut() {
                 for p in &deleted {
                     prune_path_from_arena(cached, Path::new(p));
                 }
@@ -2198,12 +2571,22 @@ fn move_items_to_trash(
 
 #[tauri::command]
 async fn find_duplicate_files(
+    dup_cancel: tauri::State<'_, DupCancelState>,
     target_path: String,
     min_size_bytes: Option<u64>,
     max_groups: Option<usize>,
 ) -> Result<Vec<DuplicateGroup>, String> {
     let min_size = min_size_bytes.unwrap_or(1_048_576).max(4096);
     let cap_groups = max_groups.unwrap_or(80).clamp(1, 200);
+
+    let cancel_flag = {
+        let fresh = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = dup_cancel.0.lock() {
+            guard.store(true, Ordering::SeqCst);
+            *guard = fresh.clone();
+        }
+        fresh
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         let root_path = PathBuf::from(&target_path);
@@ -2216,12 +2599,29 @@ async fn find_duplicate_files(
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        // Stage 1: Group candidate files >= min_size by exact logical byte size
-        let mut by_size: HashMap<u64, Vec<(PathBuf, u64)>> = HashMap::new();
-        let walker = WalkDirGeneric::<((), ())>::new(&root_path)
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let io_threads = (logical_cpus * 2).clamp(4, 16);
+
+        let cancel_worker = cancel_flag.clone();
+        let root_for_filter = root_path.clone();
+
+        // Stage 1: Parallel candidate scan >= min_size with full APFS / reparse / hardlink safety
+        let walker = WalkDirGeneric::<((), Option<(u64, u64, Option<(u64, u64)>)>)>::new(&root_path)
             .skip_hidden(false)
             .follow_links(false)
-            .process_read_dir(|_depth, _dir_path, _state, children| {
+            .parallelism(Parallelism::RayonNewPool(io_threads))
+            .process_read_dir(move |_depth, dir_path, _state, children| {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    children.clear();
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                let is_root_scan = root_for_filter == Path::new("/");
+                #[cfg(not(target_os = "macos"))]
+                let _ = (&root_for_filter, dir_path);
+
                 children.retain_mut(|entry_res| {
                     let Ok(entry) = entry_res else { return false };
                     if entry.depth == 0 {
@@ -2230,6 +2630,27 @@ async fn find_duplicate_files(
                     if entry.file_type.is_symlink() {
                         return false;
                     }
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        if dir_path == Path::new("/") {
+                            let name = entry.file_name.to_str().unwrap_or("");
+                            if name == "dev"
+                                || name == "net"
+                                || (is_root_scan && name == "Volumes")
+                            {
+                                entry.read_children_path = None;
+                                return false;
+                            }
+                        } else if dir_path == Path::new("/System/Volumes") {
+                            let name = entry.file_name.to_str().unwrap_or("");
+                            if matches!(name, "Data" | "VM" | "Preboot" | "Update") {
+                                entry.read_children_path = None;
+                                return false;
+                            }
+                        }
+                    }
+
                     if entry.file_type.is_dir() {
                         if let Some(name) = entry.file_name.to_str() {
                             if is_default_skippable_fragment_dir(name) {
@@ -2237,35 +2658,75 @@ async fn find_duplicate_files(
                                 return false;
                             }
                         }
+                        #[cfg(target_os = "windows")]
+                        {
+                            if let Ok(meta) = entry.metadata() {
+                                if is_reparse_dir(&meta) {
+                                    entry.read_children_path = None;
+                                    return false;
+                                }
+                            }
+                        }
+                        return true;
                     }
-                    true
+
+                    if entry.file_type.is_file() {
+                        let Ok(meta) = entry.metadata() else {
+                            return false;
+                        };
+                        // Skip offline cloud placeholders & files below threshold inside worker threads
+                        let Some(phys_sz) = physical_file_size(&meta) else {
+                            return false;
+                        };
+                        let sz = meta.len();
+                        if sz < min_size || phys_sz == 0 {
+                            return false;
+                        }
+                        let mod_secs = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(now_secs);
+                        #[cfg(unix)]
+                        let inode_key: Option<(u64, u64)> = {
+                            use std::os::unix::fs::MetadataExt;
+                            if meta.nlink() > 1 {
+                                Some((meta.dev(), meta.ino()))
+                            } else {
+                                None
+                            }
+                        };
+                        #[cfg(not(unix))]
+                        let inode_key: Option<(u64, u64)> = None;
+                        entry.client_state = Some((sz, mod_secs, inode_key));
+                        return true;
+                    }
+
+                    false
                 });
             });
 
-        let mut inspected: usize = 0;
+        let mut by_size: HashMap<u64, Vec<(PathBuf, u64)>> = HashMap::new();
+        let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+
         for entry in walker.into_iter().flatten() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("DUP_SCAN_CANCELLED".to_string());
+            }
             if !entry.file_type.is_file() {
                 continue;
             }
-            inspected += 1;
-            if inspected > 250_000 {
-                break;
-            }
-            if let Ok(meta) = entry.metadata() {
-                let sz = meta.len();
-                if sz >= min_size {
-                    let mod_secs = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(now_secs);
-                    by_size
-                        .entry(sz)
-                        .or_default()
-                        .push((entry.path(), mod_secs));
+            let Some((sz, mod_secs, inode_key)) = entry.client_state else {
+                continue;
+            };
+            // Never flag hardlinks sharing the same physical inode as reclaimable duplicates
+            if let Some(key) = inode_key {
+                if !seen_hardlinks.insert(key) {
+                    continue;
                 }
             }
+            by_size.entry(sz).or_default().push((entry.path(), mod_secs));
         }
 
         // Prioritize largest size buckets first for maximum reclaimable impact
@@ -2279,6 +2740,9 @@ async fn find_duplicate_files(
         let mut group_seq: usize = 0;
 
         for (size, candidates) in size_buckets {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("DUP_SCAN_CANCELLED".to_string());
+            }
             if groups.len() >= cap_groups {
                 break;
             }
@@ -2286,6 +2750,9 @@ async fn find_duplicate_files(
             // Stage 2: Fast 4KB head + 4KB tail fingerprint
             let mut by_quick: HashMap<String, Vec<(PathBuf, u64)>> = HashMap::new();
             for (path, mod_secs) in candidates {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("DUP_SCAN_CANCELLED".to_string());
+                }
                 if let Some(qh) = quick_fingerprint_file(&path, size) {
                     by_quick.entry(qh).or_default().push((path, mod_secs));
                 }
@@ -2295,6 +2762,9 @@ async fn find_duplicate_files(
             for (_qh, colliding) in by_quick.into_iter().filter(|(_, v)| v.len() >= 2) {
                 let mut by_full: HashMap<String, Vec<(PathBuf, u64)>> = HashMap::new();
                 for (path, mod_secs) in colliding {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err("DUP_SCAN_CANCELLED".to_string());
+                    }
                     if let Some(fh) = full_sha256_file(&path) {
                         by_full.entry(fh).or_default().push((path, mod_secs));
                     }
@@ -2360,16 +2830,14 @@ fn list_empty_dirs(
     limit: Option<usize>,
 ) -> Result<Vec<EmptyDirItem>, String> {
     let guard = arena_cache.0.lock().map_err(|e| e.to_string())?;
-    let Some(cached) = guard.as_ref() else {
+    let Some(idx) = find_arena_index(&guard, &root_path) else {
         return Ok(Vec::new());
     };
-    if cached.root_path != root_path {
-        return Ok(Vec::new());
-    }
+    let cached = &guard[idx];
 
     let max_items = limit.unwrap_or(200).clamp(1, 500);
     let mut out = Vec::new();
-    for (idx, node) in cached.arena.iter().enumerate().skip(1) {
+    for (dir_idx, node) in cached.arena.iter().enumerate().skip(1) {
         if out.len() >= max_items {
             break;
         }
@@ -2387,7 +2855,7 @@ fn list_empty_dirs(
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             out.push(EmptyDirItem {
-                id: format!("empty-{}", idx),
+                id: format!("empty-{}", dir_idx),
                 name: node.name.clone(),
                 path: node.path.to_string_lossy().into_owned(),
                 parent_path,
@@ -2399,7 +2867,7 @@ fn list_empty_dirs(
 }
 
 #[tauri::command]
-fn permanently_delete_items(
+async fn permanently_delete_items(
     arena_cache: tauri::State<'_, ArenaCacheState>,
     target_paths: Vec<String>,
 ) -> Result<Vec<String>, String> {
@@ -2415,29 +2883,34 @@ fn permanently_delete_items(
         }
     }
 
-    let mut deleted = Vec::with_capacity(target_paths.len());
-    let mut first_err: Option<String> = None;
+    let (deleted, first_err) = tauri::async_runtime::spawn_blocking(move || {
+        let mut deleted = Vec::with_capacity(target_paths.len());
+        let mut first_err: Option<String> = None;
 
-    for p in target_paths {
-        let path = Path::new(&p);
-        let res = if path.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
-        match res {
-            Ok(()) => deleted.push(p),
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(format!("{}: {}", p, err));
+        for p in target_paths {
+            let path = Path::new(&p);
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            match res {
+                Ok(()) => deleted.push(p),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: {}", p, err));
+                    }
                 }
             }
         }
-    }
+        (deleted, first_err)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     if !deleted.is_empty() {
         if let Ok(mut guard) = arena_cache.0.lock() {
-            if let Some(cached) = guard.as_mut() {
+            for cached in guard.iter_mut() {
                 for p in &deleted {
                     prune_path_from_arena(cached, Path::new(p));
                 }
@@ -2507,12 +2980,22 @@ async fn archive_and_clean_path(
             ));
         }
 
-        let status = Command::new("tar")
-            .arg("-czf")
+        let mut cmd = Command::new("tar");
+        cmd.arg("-czf")
             .arg(&archive_path)
             .arg("-C")
             .arg(parent)
-            .arg(name)
+            .arg(name);
+
+        // Prevent flashing a black console window on Windows
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let status = cmd
             .status()
             .map_err(|e| format!("无法调用系统归档工具 tar: {}", e))?;
 
@@ -2532,18 +3015,32 @@ async fn archive_and_clean_path(
         trash::delete(&target_for_work)
             .map_err(|e| format!("归档已生成，但移入回收站失败: {}", e))?;
 
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let archive_node = make_file_disk_node(
+            format!("arch-{}", now_secs),
+            archive_name,
+            &archive_path,
+            archive_bytes,
+            now_secs,
+            now_secs,
+        );
+
         Ok(ArchiveResult {
             archive_path: archive_path.to_string_lossy().into_owned(),
             archive_bytes,
             original_bytes,
             saved_bytes: original_bytes.saturating_sub(archive_bytes),
+            archive_node: Some(archive_node),
         })
     })
     .await
     .map_err(|e| e.to_string())??;
 
     if let Ok(mut guard) = arena_cache.0.lock() {
-        if let Some(cached) = guard.as_mut() {
+        for cached in guard.iter_mut() {
             prune_path_from_arena(cached, &target_buf);
         }
     }
@@ -2553,6 +3050,8 @@ async fn archive_and_clean_path(
 
 #[tauri::command]
 async fn rescan_subtree(
+    arena_cache: tauri::State<'_, ArenaCacheState>,
+    root_path: Option<String>,
     target_path: String,
     skip_dev_caches: Option<bool>,
     custom_skip_names: Option<Vec<String>>,
@@ -2570,9 +3069,10 @@ async fn rescan_subtree(
         }
     });
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let root_path = PathBuf::from(&target_path);
-        if !root_path.exists() || !root_path.is_dir() {
+    let target_for_sync = PathBuf::from(&target_path);
+    let (subtree, fresh_total_size, fresh_total_files) = tauri::async_runtime::spawn_blocking(move || {
+        let scan_root = PathBuf::from(&target_path);
+        if !scan_root.exists() || !scan_root.is_dir() {
             return Err(format!("无效目录: {}", target_path));
         }
 
@@ -2582,11 +3082,11 @@ async fn rescan_subtree(
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let root_arc: Arc<Path> = Arc::from(root_path.as_path());
+        let root_arc: Arc<Path> = Arc::from(scan_root.as_path());
         let mut arena: Vec<DirArenaNode> = Vec::with_capacity(256);
         arena.push(DirArenaNode {
             path: root_arc.clone(),
-            name: dir_display_name(&root_path),
+            name: dir_display_name(&scan_root),
             parent_id: None,
             total_size: 0,
             total_files: 0,
@@ -2599,7 +3099,7 @@ async fn rescan_subtree(
         dir_id_by_path.insert(root_arc, 0);
 
         let custom_ref = custom_skip_set.clone();
-        let walker = WalkDirGeneric::<((), Option<(u64, u64)>)>::new(&root_path)
+        let walker = WalkDirGeneric::<((), Option<(u64, u64)>)>::new(&scan_root)
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_depth, _dir_path, _state, children| {
@@ -2693,8 +3193,10 @@ async fn rescan_subtree(
             }
         }
 
+        let total_sz = arena[0].total_size;
+        let total_fl = arena[0].total_files;
         let mut seq: u64 = 90_000_000;
-        Ok(build_tree_from_arena(
+        let tree = build_tree_from_arena(
             &arena,
             0,
             DEFAULT_MAX_TREE_DEPTH,
@@ -2702,24 +3204,58 @@ async fn rescan_subtree(
             MAX_FINAL_CHILDREN,
             now_secs,
             &mut seq,
-        ))
+        );
+        Ok((tree, total_sz, total_fl))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    // Sync refreshed subtree size/file deltas back into the cached Arena ancestors
+    if let Some(root_p) = root_path {
+        if let Ok(mut guard) = arena_cache.0.lock() {
+            if let Some(idx) = find_arena_index(&guard, &root_p) {
+                let cached = &mut guard[idx];
+                if let Some(&dir_id) = cached.dir_id_by_path.get(&target_for_sync) {
+                    let old_size = cached.arena[dir_id].total_size;
+                    let old_files = cached.arena[dir_id].total_files;
+                    cached.arena[dir_id].total_size = fresh_total_size;
+                    cached.arena[dir_id].total_files = fresh_total_files;
+                    let mut cursor = cached.arena[dir_id].parent_id;
+                    while let Some(id) = cursor {
+                        let dnode = &mut cached.arena[id];
+                        dnode.total_size = dnode
+                            .total_size
+                            .saturating_sub(old_size)
+                            .saturating_add(fresh_total_size);
+                        dnode.total_files = dnode
+                            .total_files
+                            .saturating_sub(old_files)
+                            .saturating_add(fresh_total_files);
+                        cursor = dnode.parent_id;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(subtree)
 }
 
 fn main() {
     tauri::Builder::default()
         .manage(ScanCancelState::default())
+        .manage(DupCancelState::default())
         .manage(ArenaCacheState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             list_volumes,
             pick_directory,
             cancel_scan,
+            cancel_duplicate_scan,
             scan_directory,
             get_subtree_at_path,
             get_largest_files,
+            get_extension_summary,
             query_arena_files,
             scan_dev_caches,
             find_duplicate_files,
@@ -2727,6 +3263,7 @@ fn main() {
             rescan_subtree,
             open_item,
             reveal_in_folder,
+            open_full_disk_access_settings,
             move_to_trash,
             move_items_to_trash,
             permanently_delete_items,
@@ -2735,3 +3272,167 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running TinyDisk application");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mini_sha256_matches_nist_test_vectors() {
+        // Empty input ""
+        let h_empty = MiniSha256::new().finalize_hex();
+        assert_eq!(
+            h_empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        // "abc"
+        let mut h_abc = MiniSha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // Multi-block streaming update (> 64 bytes)
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let mut h_multi = MiniSha256::new();
+        h_multi.update(&msg[..19]);
+        h_multi.update(&msg[19..]);
+        assert_eq!(
+            h_multi.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn protected_system_paths_block_roots_and_os_dirs() {
+        assert!(is_protected_system_path(Path::new("")));
+        assert!(is_protected_system_path(Path::new("/")));
+        assert!(is_protected_system_path(Path::new("C:\\")));
+        assert!(is_protected_system_path(Path::new("D:")));
+        assert!(!is_protected_system_path(Path::new("/Users/alex/Downloads/old.zip")));
+        assert!(!is_protected_system_path(Path::new("C:\\Projects\\demo\\node_modules")));
+    }
+
+    #[test]
+    fn glob_and_serialized_filter_rules_work_accurately() {
+        assert!(glob_match_ci("*.mp4", "Vacation_4K.MP4"));
+        assert!(!glob_match_ci("*.mp4", "Vacation.mov"));
+        assert!(glob_match_ci("test_?.log", "test_1.log"));
+
+        let sample = DiskNode {
+            id: "f-1".into(),
+            name: "render_4k.mov".into(),
+            path: "/Users/alex/Movies/render_4k.mov".into(),
+            size: 2_500_000_000,
+            is_dir: false,
+            modified_days_ago: 120,
+            extension: "mov".into(),
+            category: "media".into(),
+            file_count: 1,
+            children: None,
+            has_more_children: false,
+        };
+
+        let rules = vec![
+            SerializedFilterRule {
+                negate: false,
+                kind: "size".into(),
+                op: Some(">".into()),
+                threshold: Some(1_000_000_000.0),
+                glob: None,
+                text: None,
+            },
+            SerializedFilterRule {
+                negate: false,
+                kind: "age".into(),
+                op: Some(">".into()),
+                threshold: Some(90.0),
+                glob: None,
+                text: None,
+            },
+            SerializedFilterRule {
+                negate: false,
+                kind: "glob".into(),
+                op: None,
+                threshold: None,
+                glob: Some("*.mov".into()),
+                text: None,
+            },
+        ];
+        assert!(matches_serialized_filter_rules(&sample, &rules));
+    }
+
+    #[test]
+    fn cleanable_space_blackholes_include_docker_wechat_and_xcode() {
+        assert!(is_cleanable_dev_cache_name("com.docker.docker", None));
+        assert!(is_cleanable_dev_cache_name("com.tencent.xinWeChat", None));
+        assert!(is_cleanable_dev_cache_name("iOS DeviceSupport", None));
+        assert!(is_cleanable_dev_cache_name("node_modules", None));
+        assert!(!is_cleanable_dev_cache_name(".git", None));
+    }
+
+    #[test]
+    fn arena_lru_evicts_oldest_and_prune_deducts_ancestor_bytes() {
+        let make_arena = |root: &str| {
+            let root_p: Arc<Path> = Arc::from(Path::new(root));
+            let child_p: Arc<Path> = Arc::from(Path::new(root).join("sub"));
+            let mut heap = BinaryHeap::new();
+            heap.push(MinSizeFileEntry {
+                size: 500,
+                modified_secs: 10,
+                file_name: OsString::from("big.bin"),
+            });
+            let arena = vec![
+                DirArenaNode {
+                    path: root_p.clone(),
+                    name: root.to_string(),
+                    parent_id: None,
+                    total_size: 500,
+                    total_files: 1,
+                    child_dirs: vec![1],
+                    top_files: BinaryHeap::new(),
+                    deleted: false,
+                },
+                DirArenaNode {
+                    path: child_p.clone(),
+                    name: "sub".to_string(),
+                    parent_id: Some(0),
+                    total_size: 500,
+                    total_files: 1,
+                    child_dirs: Vec::new(),
+                    top_files: heap,
+                    deleted: false,
+                },
+            ];
+            let mut map = HashMap::new();
+            map.insert(root_p.to_path_buf(), 0);
+            map.insert(child_p.to_path_buf(), 1);
+            CachedScanArena {
+                root_path: root.to_string(),
+                now_secs: 100,
+                arena,
+                dir_id_by_path: map,
+                global_top_files: Vec::new(),
+                skipped_cache_paths: Vec::new(),
+                ext_stats: HashMap::new(),
+            }
+        };
+
+        let mut cache = Vec::new();
+        upsert_arena_lru(&mut cache, make_arena("/vol1"));
+        upsert_arena_lru(&mut cache, make_arena("/vol2"));
+        upsert_arena_lru(&mut cache, make_arena("/vol3"));
+        upsert_arena_lru(&mut cache, make_arena("/vol4"));
+        assert_eq!(cache.len(), MAX_CACHED_ARENAS);
+        assert!(find_arena_index(&cache, "/vol1").is_none());
+        assert!(find_arena_index(&cache, "/vol4").is_some());
+
+        let idx = find_arena_index(&cache, "/vol4").unwrap();
+        prune_path_from_arena(&mut cache[idx], Path::new("/vol4/sub/big.bin"));
+        assert_eq!(cache[idx].arena[0].total_size, 0);
+        assert_eq!(cache[idx].arena[0].total_files, 0);
+    }
+}
+

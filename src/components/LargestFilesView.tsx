@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   ArrowUpRight,
   CheckSquare,
+  Download,
   ExternalLink,
   FileStack,
   Filter,
@@ -14,7 +15,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { DiskNode } from '../types/disk';
+import { DiskNode, ExtensionSummaryItem } from '../types/disk';
 import { CATEGORY_META } from '../utils/categoryPalette';
 import { isProtectedSystemPathClient } from '../utils/devCacheHelpers';
 import { formatBytes } from '../utils/filterParser';
@@ -29,6 +30,7 @@ type ListMode = 'files' | 'extensions';
 interface LargestFilesViewProps {
   viewRoot: DiskNode;
   externalFiles?: DiskNode[] | null;
+  nativeExtensionSummary?: ExtensionSummaryItem[] | null;
   isNativeTauri: boolean;
   onLocateInTreemap: (node: DiskNode) => void;
   onOpenItem: (node: DiskNode) => void;
@@ -37,6 +39,12 @@ interface LargestFilesViewProps {
   onBatchMoveToTrash: (nodes: DiskNode[]) => Promise<void>;
   onBatchPermanentDelete?: (nodes: DiskNode[]) => Promise<void>;
   onFilterExtension?: (extension: string) => void;
+  onExportReport?: (
+    format: 'csv' | 'markdown',
+    mode: 'files' | 'extensions',
+    files: DiskNode[],
+    extensions: ExtensionSummaryItem[]
+  ) => void;
   onContextMenuNode: (e: React.MouseEvent, node: DiskNode) => void;
 }
 
@@ -45,6 +53,7 @@ const PAGE_SIZE = 150;
 export const LargestFilesView: React.FC<LargestFilesViewProps> = ({
   viewRoot,
   externalFiles,
+  nativeExtensionSummary,
   isNativeTauri,
   onLocateInTreemap,
   onOpenItem,
@@ -53,6 +62,7 @@ export const LargestFilesView: React.FC<LargestFilesViewProps> = ({
   onBatchMoveToTrash,
   onBatchPermanentDelete,
   onFilterExtension,
+  onExportReport,
   onContextMenuNode,
 }) => {
   const [listMode, setListMode] = useState<ListMode>('files');
@@ -95,9 +105,16 @@ export const LargestFilesView: React.FC<LargestFilesViewProps> = ({
     return list;
   }, [rawFiles, sortField, sortDir]);
 
+  const usingNativeExtensionSummary = Boolean(
+    nativeExtensionSummary && nativeExtensionSummary.length > 0
+  );
+
   const extensionSummary = useMemo(
-    () => summarizeByExtension(rawFiles, viewRoot.size),
-    [rawFiles, viewRoot.size]
+    () =>
+      usingNativeExtensionSummary
+        ? (nativeExtensionSummary as ExtensionSummaryItem[])
+        : summarizeByExtension(rawFiles, viewRoot.size),
+    [nativeExtensionSummary, rawFiles, usingNativeExtensionSummary, viewRoot.size]
   );
 
   const visibleFiles = useMemo(
@@ -227,10 +244,48 @@ export const LargestFilesView: React.FC<LargestFilesViewProps> = ({
           </button>
         </div>
 
-        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
-          {listMode === 'files'
-            ? `展示当前目录 Top ${Math.min(visibleFiles.length, sortedFiles.length).toLocaleString()} 个大文件`
-            : `共聚合 ${extensionSummary.length} 种文件扩展名 · 点击「筛选此类」即可聚焦`}
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate hidden sm:flex items-center gap-1.5">
+            {listMode === 'extensions' && usingNativeExtensionSummary && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/30 font-sans text-[10px] font-medium shrink-0">
+                全盘精确统计
+              </span>
+            )}
+            <span className="truncate">
+              {listMode === 'files'
+                ? `展示当前目录 Top ${Math.min(visibleFiles.length, sortedFiles.length).toLocaleString()} 个大文件`
+                : `共聚合 ${extensionSummary.length} 种文件扩展名 · 点击「筛选此类」即可聚焦`}
+            </span>
+          </div>
+
+          {onExportReport && (
+            <div className="inline-flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="export-csv-btn"
+                onClick={() => onExportReport('csv', listMode, sortedFiles, extensionSummary)}
+                title={
+                  listMode === 'files'
+                    ? '导出当前大文件明细为 CSV（兼容 Excel）'
+                    : '导出扩展名占用统计为 CSV（兼容 Excel）'
+                }
+                className="inline-flex items-center gap-1 h-6 px-2 text-[11px] font-medium rounded border border-slate-200 dark:border-[#323A4C] bg-white dark:bg-[#1E232F] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#262C3B] transition-colors cursor-pointer"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                <span>导出 CSV</span>
+              </button>
+              <button
+                type="button"
+                data-testid="export-md-btn"
+                onClick={() => onExportReport('markdown', listMode, sortedFiles, extensionSummary)}
+                title="导出当前目录空间体检 Markdown 汇总报告"
+                className="inline-flex items-center gap-1 h-6 px-2 text-[11px] font-medium rounded border border-slate-200 dark:border-[#323A4C] bg-white dark:bg-[#1E232F] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#262C3B] transition-colors cursor-pointer"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                <span>导出 MD</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

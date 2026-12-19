@@ -85,9 +85,83 @@ export function mergeSubtreeByPath(
   });
 
   if (!changed) return root;
+
+  // Recompute directory size & fileCount accurately when a child subtree was rescanned
+  // while preserving any truncated/aggregated size beyond direct children if none changed size.
+  const prevChildrenSum = root.children.reduce((acc, c) => acc + c.size, 0);
+  const nextChildrenSum = nextChildren.reduce((acc, c) => acc + c.size, 0);
+  const sizeDelta = nextChildrenSum - prevChildrenSum;
+
+  const prevFilesSum = root.children.reduce((acc, c) => acc + (c.fileCount || (c.isDir ? 0 : 1)), 0);
+  const nextFilesSum = nextChildren.reduce((acc, c) => acc + (c.fileCount || (c.isDir ? 0 : 1)), 0);
+  const filesDelta = nextFilesSum - prevFilesSum;
+
+  const sortedNext = [...nextChildren].sort((a, b) => b.size - a.size);
+
   return {
     ...root,
-    children: nextChildren,
+    size: Math.max(0, root.size + sizeDelta),
+    fileCount: Math.max(0, root.fileCount + filesDelta),
+    children: sortedNext,
+  };
+}
+
+/**
+ * Immutably inserts or replaces a file node inside its parent directory and propagates
+ * size & fileCount upward (e.g. immediately displaying a newly created .tar.gz archive).
+ */
+export function upsertChildNodeByParentPath(
+  root: DiskNode,
+  parentPath: string,
+  childNode: DiskNode
+): DiskNode {
+  const normRoot = root.path.replace(/[/\\]+$/, '');
+  const normParent = parentPath.replace(/[/\\]+$/, '');
+
+  if (normRoot === normParent) {
+    const existing = root.children ?? [];
+    const prevMatch = existing.find((c) => c.path === childNode.path);
+    const filtered = existing.filter((c) => c.path !== childNode.path);
+    const nextChildren = [...filtered, childNode].sort((a, b) => b.size - a.size);
+    const sizeDelta = childNode.size - (prevMatch?.size ?? 0);
+    const fileDelta =
+      (childNode.fileCount || 1) - (prevMatch ? prevMatch.fileCount || 1 : 0);
+    return {
+      ...root,
+      size: Math.max(0, root.size + sizeDelta),
+      fileCount: Math.max(0, root.fileCount + fileDelta),
+      children: nextChildren,
+    };
+  }
+
+  if (!root.children || root.children.length === 0) return root;
+
+  let changed = false;
+  const nextChildren = root.children.map((child) => {
+    if (!child.isDir) return child;
+    const normChild = child.path.replace(/[/\\]+$/, '');
+    const isMatchOrAncestor =
+      normParent === normChild ||
+      (normChild.length > 0 &&
+        (normParent.startsWith(normChild + '/') ||
+          normParent.startsWith(normChild + '\\')));
+    if (!isMatchOrAncestor) return child;
+    const updated = upsertChildNodeByParentPath(child, parentPath, childNode);
+    if (updated !== child) changed = true;
+    return updated;
+  });
+
+  if (!changed) return root;
+  const prevChildrenSum = root.children.reduce((acc, c) => acc + c.size, 0);
+  const nextChildrenSum = nextChildren.reduce((acc, c) => acc + c.size, 0);
+  const prevFilesSum = root.children.reduce((acc, c) => acc + (c.fileCount || (c.isDir ? 0 : 1)), 0);
+  const nextFilesSum = nextChildren.reduce((acc, c) => acc + (c.fileCount || (c.isDir ? 0 : 1)), 0);
+
+  return {
+    ...root,
+    size: Math.max(0, root.size + (nextChildrenSum - prevChildrenSum)),
+    fileCount: Math.max(0, root.fileCount + (nextFilesSum - prevFilesSum)),
+    children: [...nextChildren].sort((a, b) => b.size - a.size),
   };
 }
 
