@@ -1805,7 +1805,7 @@ async fn scan_dev_caches(
                         candidate_dirs.push(p.clone());
                     }
                 }
-            }
+            };
         }
 
         let mut results: Vec<DevCacheItem> = Vec::with_capacity(candidate_dirs.len());
