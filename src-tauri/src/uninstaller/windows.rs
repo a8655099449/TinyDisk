@@ -77,19 +77,20 @@ fn system_time_to_ms(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
 }
 
+fn update_max_time(best: &mut Option<u64>, t: SystemTime) {
+    if let Some(ms) = system_time_to_ms(t) {
+        *best = Some(best.map_or(ms, |prev| prev.max(ms)));
+    }
+}
+
 fn estimate_exe_last_used_ms(icon_source: &str, install_location: &str) -> Option<u64> {
     let mut best: Option<u64> = None;
-    let mut consider = |t: SystemTime| {
-        if let Some(ms) = system_time_to_ms(t) {
-            best = Some(best.map_or(ms, |prev| prev.max(ms)));
-        }
-    };
 
     if !icon_source.is_empty() {
         let p = Path::new(icon_source);
         if let Ok(meta) = std::fs::metadata(p) {
             if let Ok(atime) = meta.accessed() {
-                consider(atime);
+                update_max_time(&mut best, atime);
             }
         }
         // Check Windows Prefetch (if accessible) for real last launch timestamp
@@ -97,12 +98,13 @@ fn estimate_exe_last_used_ms(icon_source: &str, install_location: &str) -> Optio
             let prefix = format!("{}-", stem.to_ascii_uppercase());
             if let Ok(entries) = std::fs::read_dir(r"C:\Windows\Prefetch") {
                 for entry in entries.flatten() {
-                    if let Some(fname) = entry.file_name().to_str() {
+                    let fname_os = entry.file_name();
+                    if let Some(fname) = fname_os.to_str() {
                         let up = fname.to_ascii_uppercase();
                         if up.starts_with(&prefix) && up.ends_with(".PF") {
                             if let Ok(meta) = entry.metadata() {
                                 if let Ok(mtime) = meta.modified() {
-                                    consider(mtime);
+                                    update_max_time(&mut best, mtime);
                                 }
                             }
                         }
@@ -115,7 +117,7 @@ fn estimate_exe_last_used_ms(icon_source: &str, install_location: &str) -> Optio
     if best.is_none() && !install_location.is_empty() {
         if let Ok(meta) = std::fs::metadata(install_location) {
             if let Ok(atime) = meta.accessed() {
-                consider(atime);
+                update_max_time(&mut best, atime);
             }
         }
     }
@@ -143,7 +145,10 @@ fn extract_windows_icons_batch(targets: &[(String, String)]) -> HashMap<String, 
         .iter()
         .take(120)
         .filter(|(_, p)| !p.is_empty())
-        .map(|(id, p)| IconReq { id, path: p })
+        .map(|(id, p)| IconReq {
+            id: id.as_str(),
+            path: p.as_str(),
+        })
         .collect();
     if reqs.is_empty() {
         return out_map;
