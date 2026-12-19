@@ -124,7 +124,7 @@ jobs:
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
@@ -167,6 +167,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build and package TinyDisk desktop artifacts
+        shell: bash
         env:
           VITE_GITHUB_REPO: ${{ github.repository }}
         run: |
