@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod uninstaller;
+
 use jwalk::{Parallelism, WalkDirGeneric};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
@@ -3267,7 +3269,13 @@ fn main() {
             move_to_trash,
             move_items_to_trash,
             permanently_delete_items,
-            archive_and_clean_path
+            archive_and_clean_path,
+            uninstaller::list_installed_apps,
+            uninstaller::run_standard_uninstall,
+            uninstaller::scan_app_leftovers,
+            uninstaller::clean_app_leftovers,
+            uninstaller::force_uninstall_app,
+            uninstaller::open_app_install_location
         ])
         .run(tauri::generate_context!())
         .expect("error while running TinyDisk application");

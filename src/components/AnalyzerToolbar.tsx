@@ -14,6 +14,7 @@ import {
   List,
   Minus,
   Moon,
+  PackageX,
   PanelRight,
   Plus,
   RefreshCw,
@@ -70,6 +71,7 @@ interface AnalyzerToolbarProps {
   onRescan: () => void;
   onToggleSkipDevCaches: () => void;
   onOpenDevCacheModal: () => void;
+  onOpenUninstaller: () => void;
   onToggleSnapshotDiff?: () => void;
   onSaveSnapshotNow?: () => void;
   onNavigateBreadcrumb: (node: DiskNode) => void;
@@ -124,6 +126,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
   onRescan,
   onToggleSkipDevCaches,
   onOpenDevCacheModal,
+  onOpenUninstaller,
   onToggleSnapshotDiff,
   onSaveSnapshotNow,
   onNavigateBreadcrumb,
@@ -215,6 +218,19 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
     >
       <Sparkles className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" aria-hidden="true" />
       <span>空间体检</span>
+    </button>
+  );
+
+  const uninstallerButton = (
+    <button
+      type="button"
+      onClick={onOpenUninstaller}
+      data-testid="open-uninstaller-btn"
+      title="应用卸载与残留清理：常规卸载、强制卸载与磁盘/注册表/自启残留清理"
+      className="inline-flex items-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-md border border-slate-200 dark:border-[#2E3546] bg-white dark:bg-[#1E232F] hover:bg-slate-50 dark:hover:bg-[#252B3A] text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+    >
+      <PackageX className="w-3.5 h-3.5 text-rose-500 dark:text-rose-400" aria-hidden="true" />
+      <span>应用卸载</span>
     </button>
   );
 
@@ -401,6 +417,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
         <div className="flex items-center gap-1.5 shrink-0">
           {isOverview && fastScanToggle}
           {isOverview && cleanupCenterButton}
+          {isOverview && uninstallerButton}
 
           {!isOverview && (
             <div
@@ -563,6 +580,7 @@ export const AnalyzerToolbar: React.FC<AnalyzerToolbarProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             {fastScanToggle}
             {cleanupCenterButton}
+            {uninstallerButton}
 
             {onToggleSnapshotDiff && (
               <div className="relative" onMouseDown={(e) => e.stopPropagation()}>

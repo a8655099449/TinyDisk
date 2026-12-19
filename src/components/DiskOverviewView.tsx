@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, FolderOpen, HardDrive, Zap } from 'lucide-react';
+import { ArrowRight, FolderOpen, HardDrive, PackageX, Zap } from 'lucide-react';
 import { formatBytes } from '../utils/filterParser';
 
 export interface OverviewDiskItem {
@@ -23,6 +23,7 @@ interface DiskOverviewViewProps {
   onSelectDisk: (diskId: string) => void;
   onEnterDisk: (diskId: string) => void;
   onPickFolder: () => void;
+  onOpenUninstaller?: () => void;
 }
 
 const DRIVE_SEGMENT_COLORS = [
@@ -41,6 +42,7 @@ export const DiskOverviewView: React.FC<DiskOverviewViewProps> = ({
   onSelectDisk,
   onEnterDisk,
   onPickFolder,
+  onOpenUninstaller,
 }) => {
   const activeDisk =
     disks.find((d) => d.id === selectedDiskId) ?? (disks.length > 0 ? disks[0] : null);
@@ -221,29 +223,57 @@ export const DiskOverviewView: React.FC<DiskOverviewViewProps> = ({
             </div>
           )}
 
-          {/* Clean Full-Width Specific Directory Action Row */}
-          <button
-            type="button"
-            onClick={onPickFolder}
-            className="w-full px-5 py-3.5 rounded-xl border border-dashed border-slate-300/90 dark:border-[#2E3546] bg-white/70 dark:bg-[#171A22]/70 hover:bg-white dark:hover:bg-[#1B1F2A] hover:border-slate-400 dark:hover:border-[#3E475E] flex items-center justify-between gap-4 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-[#222734] flex items-center justify-center text-slate-600 dark:text-slate-300 shrink-0">
-                <FolderOpen className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  单独扫描指定文件夹
+          {/* Clean 2-Column Quick Actions Row (Scan Specific Folder + App Uninstaller) */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <button
+              type="button"
+              onClick={onPickFolder}
+              className="w-full px-4 py-3.5 rounded-xl border border-dashed border-slate-300/90 dark:border-[#2E3546] bg-white/70 dark:bg-[#171A22]/70 hover:bg-white dark:hover:bg-[#1B1F2A] hover:border-slate-400 dark:hover:border-[#3E475E] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-[#222734] flex items-center justify-center text-slate-600 dark:text-slate-300 shrink-0">
+                  <FolderOpen className="w-4 h-4" aria-hidden="true" />
                 </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  无需扫描整块硬盘，直接选取任意项目或个人目录快速分析
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    单独扫描指定文件夹
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    直接选取任意项目或个人目录快速分析
+                  </div>
                 </div>
               </div>
-            </div>
-            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
-              浏览目录 →
-            </span>
-          </button>
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+                浏览目录 →
+              </span>
+            </button>
+
+            {onOpenUninstaller && (
+              <button
+                type="button"
+                data-testid="overview-open-uninstaller-btn"
+                onClick={onOpenUninstaller}
+                className="w-full px-4 py-3.5 rounded-xl border border-slate-200/90 dark:border-[#2A3042] bg-white/85 dark:bg-[#171A22]/85 hover:bg-white dark:hover:bg-[#1B1F2A] hover:border-rose-300 dark:hover:border-rose-500/45 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/15 border border-rose-200/70 dark:border-rose-500/25 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
+                    <PackageX className="w-4 h-4" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      应用卸载与残留清理
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      原生卸载并深度清理残留目录、注册表与自启项
+                    </div>
+                  </div>
+                </div>
+                <span className="text-xs font-semibold text-rose-600 dark:text-rose-400 whitespace-nowrap shrink-0">
+                  管理应用 →
+                </span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

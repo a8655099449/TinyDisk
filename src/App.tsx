@@ -19,6 +19,7 @@ import { InspectorSidebar } from './components/InspectorSidebar';
 import { LargestFilesView } from './components/LargestFilesView';
 import { ScanProgressBar } from './components/ScanProgressBar';
 import { AboutUpdateModal } from './components/AboutUpdateModal';
+import { AppUninstallerModal } from './components/AppUninstallerModal';
 import { DevCacheModal } from './components/DevCacheModal';
 import { NodeContextMenu } from './components/NodeContextMenu';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -244,6 +245,7 @@ export default function App() {
 
   // Unified Space Cleanup Center state (Caches & Space Blackholes + Duplicates + Empty Dirs)
   const [showDevCacheModal, setShowDevCacheModal] = useState<boolean>(false);
+  const [showUninstallerModal, setShowUninstallerModal] = useState<boolean>(false);
   const [isLoadingDevCaches, setIsLoadingDevCaches] = useState<boolean>(false);
   const [isLoadingDuplicates, setIsLoadingDuplicates] = useState<boolean>(false);
   const [devCacheItems, setDevCacheItems] = useState<DevCacheItem[]>([]);
@@ -2060,6 +2062,7 @@ export default function App() {
         }}
         onToggleSkipDevCaches={handleToggleSkipDevCaches}
         onOpenDevCacheModal={handleOpenDevCacheModal}
+        onOpenUninstaller={() => setShowUninstallerModal(true)}
         onToggleSnapshotDiff={() => setSnapshotDiffActive((prev) => !prev)}
         onSaveSnapshotNow={handleSaveSnapshotNow}
         onNavigateBreadcrumb={handleDrillDown}
@@ -2114,6 +2117,7 @@ export default function App() {
             onSelectDisk={(diskId) => setSelectedOverviewDiskId(diskId)}
             onEnterDisk={handleSelectTarget}
             onPickFolder={handlePickFolder}
+            onOpenUninstaller={() => setShowUninstallerModal(true)}
           />
         ) : !viewRoot ? (
           <ScanProgressBar
@@ -2446,6 +2450,14 @@ export default function App() {
           setCustomSkipNames(nextNames);
           showToast(`已更新极速跳过规则（共 ${nextNames.length} 项）`);
         }}
+      />
+
+      <AppUninstallerModal
+        isOpen={showUninstallerModal}
+        isNativeTauri={isNative}
+        onClose={() => setShowUninstallerModal(false)}
+        onFreedSpace={recordFreedEntries}
+        onShowToast={showToast}
       />
 
       <ShortcutsModal
