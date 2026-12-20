@@ -242,6 +242,21 @@ jobs:
           fail_on_unmatched_files: true
           files: release-final/*
 
+      - name: Sync installers & latest.json to self-hosted mirror (keep 5 versions)
+        env:
+          ASSETS_SSH_HOST: ${{ secrets.ASSETS_SSH_HOST }}
+          ASSETS_SSH_USER: ${{ secrets.ASSETS_SSH_USER || 'liteupload' }}
+          ASSETS_SSH_KEY: ${{ secrets.ASSETS_SSH_KEY }}
+          ASSETS_REMOTE_DIR: ${{ secrets.ASSETS_REMOTE_DIR || '/lite-releases' }}
+          RELEASES_BASE_URL: https://releases.kkjss.top
+        run: |
+          node scripts/publish-selfhost-release.mjs \
+            --app=tinydisk \
+            --tag="${{ needs.prepare.outputs.tag }}" \
+            --dir="release-final" \
+            --repo="${{ github.repository }}" \
+            --notes-file="release-body.md"
+
       - name: Archive release doc, update CHANGELOG.md, and advance to next dev version
         shell: bash
         env:

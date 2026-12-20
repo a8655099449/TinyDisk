@@ -54,7 +54,10 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 6500;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
+export const SELF_HOSTED_MANIFEST_URL = 'https://releases.kkjss.top/tinydisk/latest.json';
+
 const ALLOWED_GITHUB_HOSTS = new Set([
+  'releases.kkjss.top',
   'api.github.com',
   'github.com',
   'objects.githubusercontent.com',
@@ -257,8 +260,87 @@ export async function checkGitHubLatestRelease(
   }
 
   const requestPromise = (async (): Promise<ReleaseCheckResult> => {
-    const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`;
     const fallbackReleaseUrl = `https://github.com/${repo}/releases`;
+
+    // 1. Primary: self-hosted manifest on releases.kkjss.top (no GitHub API rate limit)
+    if (!options.fetchImpl && repo.toLowerCase() === 'a8655099449/tinydisk') {
+      try {
+        const mResp = await fetchWithTimeout(
+          SELF_HOSTED_MANIFEST_URL,
+          fetchImpl,
+          Math.min(timeoutMs, 5000),
+          { Accept: 'application/json' }
+        );
+        if (mResp.ok) {
+          const m = (await mResp.json()) as {
+            tag_name?: string;
+            version?: string;
+            name?: string;
+            notes?: string;
+            release_url?: string;
+            published_at?: string;
+            assets?: Array<{
+              name?: string;
+              download_url?: string;
+              size?: number;
+              sha256?: string;
+            }>;
+          };
+          const rawTag = m.tag_name ?? m.version;
+          if (typeof rawTag === 'string' && rawTag.trim()) {
+            const latestVersion = normalizeSemver(rawTag);
+            const normalizedAssets: GitHubReleaseAsset[] = (Array.isArray(m.assets) ? m.assets : [])
+              .filter(
+                (a): a is { name: string; download_url: string; size?: number; sha256?: string } =>
+                  Boolean(a && typeof a.name === 'string' && typeof a.download_url === 'string')
+              )
+              .map((a) => ({
+                name: a.name,
+                browser_download_url: a.download_url,
+                size: typeof a.size === 'number' ? a.size : 0,
+                digest: a.sha256 ? `sha256:${a.sha256}` : null,
+              }));
+            const matchedRaw = selectMatchingReleaseAsset(normalizedAssets, platform);
+            const matchedAsset: MatchedReleaseAsset | null = matchedRaw
+              ? {
+                  name: matchedRaw.name,
+                  downloadUrl: matchedRaw.browser_download_url,
+                  size: matchedRaw.size,
+                  sha256: extractDigestSha256(matchedRaw.digest),
+                }
+              : null;
+            const releaseUrl =
+              typeof m.release_url === 'string' && isAllowedGitHubUrl(m.release_url)
+                ? m.release_url
+                : fallbackReleaseUrl;
+            const cmp = compareSemver(latestVersion, currentVersion);
+            const result: ReleaseCheckResult = {
+              status: cmp > 0 ? 'update-available' : 'up-to-date',
+              currentVersion,
+              latestVersion,
+              tagName: rawTag.startsWith('v') ? rawTag : `v${latestVersion}`,
+              releaseName: m.name || `TinyDisk v${latestVersion}`,
+              releaseUrl,
+              publishedAt: m.published_at ?? null,
+              releaseNotes: typeof m.notes === 'string' ? m.notes.trim() : '',
+              platform,
+              asset: matchedAsset,
+              checkedAt: Date.now(),
+            };
+            resultCache.set(cacheKey, {
+              expiresAt: Date.now() + CACHE_TTL_MS,
+              result,
+            });
+            return result;
+          }
+        }
+      } catch {
+        // Fall through silently to GitHub Releases API fallback
+      }
+    }
+
+    // 2. Fallback: GitHub public Releases API
+    const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`;
 
     const response = await fetchWithTimeout(apiUrl, fetchImpl, timeoutMs, {
       Accept: 'application/vnd.github+json',
