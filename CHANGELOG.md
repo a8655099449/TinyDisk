@@ -2,6 +2,11 @@
 
 本项目遵循「逢 10 进 1」版本号规则，每次正式发版均自动归档更新要点至本文件与 `docs/releases/`。
 
+## [v0.1.4] - 2026-12-20
+
+## 变更记录
+- feat(uninstaller): add app enrichment support for macOS and Windows (d2b25b2)
+
 ## [v0.1.3] - 2026-12-20
 
 ## 变更记录
