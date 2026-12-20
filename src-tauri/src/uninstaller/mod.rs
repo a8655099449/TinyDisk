@@ -23,6 +23,8 @@ pub struct InstalledApp {
     pub cache_size_bytes: u64,
     pub last_used_at: Option<u64>,
     pub icon_data_url: String,
+    #[serde(default)]
+    pub icon_source_path: String,
     /// `"user"` | `"system_app"` | `"system_core"`
     pub app_category: String,
     pub install_location: String,
@@ -34,6 +36,17 @@ pub struct InstalledApp {
     pub is_system_component: bool,
     pub is_protected: bool,
     pub protect_reason: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppEnrichmentPatch {
+    pub id: String,
+    pub app_size_bytes: u64,
+    pub cache_size_bytes: u64,
+    pub estimated_size_bytes: u64,
+    pub last_used_at: Option<u64>,
+    pub icon_data_url: String,
 }
 
 /// Minimal zero-dependency RFC 4648 base64 encoder for PNG icon data URLs.
@@ -117,6 +130,32 @@ pub async fn list_installed_apps(
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             let _ = show_sys;
+            Ok(Vec::new())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn enrich_installed_apps(
+    apps: Vec<InstalledApp>,
+) -> Result<Vec<AppEnrichmentPatch>, String> {
+    if apps.is_empty() {
+        return Ok(Vec::new());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(windows::enrich_installed_apps_impl(&apps))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(macos::enrich_installed_apps_impl(&apps))
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let _ = apps;
             Ok(Vec::new())
         }
     })

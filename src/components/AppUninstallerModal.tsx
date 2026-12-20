@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -31,11 +31,14 @@ import type {
 } from '../types/uninstaller';
 import {
   cleanAppLeftovers,
+  enrichInstalledApps,
   forceUninstallApp,
+  getCachedInstalledApps,
   listInstalledApps,
   openAppInstallLocation,
   runStandardUninstall,
   scanAppLeftovers,
+  updateCachedInstalledApps,
 } from '../services/uninstallerAdapter';
 import {
   filterAndSortInstalledApps,
@@ -48,6 +51,8 @@ import {
   getRegistryHiveLabel,
   groupLeftoversByCategory,
   isFilesystemLeftover,
+  mergeAppEnrichmentPatches,
+  pickNextEnrichmentBatch,
   summarizeSelectedLeftovers,
 } from '../utils/uninstallerHelpers';
 import { formatBytes } from '../utils/filterParser';
@@ -126,6 +131,9 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
   const [apps, setApps] = useState<InstalledApp[]>([]);
   const [isLoadingList, setIsLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [enrichProgress, setEnrichProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
 
   // List filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -133,6 +141,12 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
   const [onlyLarge, setOnlyLarge] = useState(false);
   const [onlyUnused, setOnlyUnused] = useState(false);
   const [includeSystem, setIncludeSystem] = useState(false);
+
+  // Refs for cancellation-safe prioritized background enrichment
+  const appsRef = useRef<InstalledApp[]>([]);
+  const filteredAppsRef = useRef<InstalledApp[]>([]);
+  const enrichedIdsRef = useRef<Set<string>>(new Set());
+  const enrichRunIdRef = useRef(0);
 
   // Active workflow state
   const [activeApp, setActiveApp] = useState<InstalledApp | null>(null);
@@ -146,21 +160,107 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
   const [cleanupResult, setCleanupResult] = useState<CleanupExecutionResult | null>(null);
   const [isCleaning, setIsCleaning] = useState(false);
 
-  const loadApps = useCallback(async (showSystem: boolean) => {
-    setIsLoadingList(true);
-    setListError(null);
-    try {
-      const list = await listInstalledApps(showSystem);
-      setApps(list);
-    } catch (err) {
-      setListError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsLoadingList(false);
+  const runBackgroundEnrichment = useCallback(async (runId: number, showSystem: boolean) => {
+    while (enrichRunIdRef.current === runId) {
+      const total = appsRef.current.length;
+      const batch = pickNextEnrichmentBatch(
+        filteredAppsRef.current,
+        appsRef.current,
+        enrichedIdsRef.current,
+        20
+      );
+      if (batch.length === 0) {
+        if (enrichRunIdRef.current === runId) {
+          setEnrichProgress(null);
+        }
+        return;
+      }
+
+      if (enrichRunIdRef.current === runId) {
+        setEnrichProgress({ done: enrichedIdsRef.current.size, total });
+      }
+
+      try {
+        const patches = await enrichInstalledApps(batch);
+        if (enrichRunIdRef.current !== runId) return;
+
+        for (const item of batch) {
+          enrichedIdsRef.current.add(item.id);
+        }
+
+        const merged = mergeAppEnrichmentPatches(appsRef.current, patches);
+        appsRef.current = merged;
+        setApps(merged);
+        updateCachedInstalledApps(showSystem, merged, enrichedIdsRef.current);
+
+        if (enrichedIdsRef.current.size >= merged.length) {
+          setEnrichProgress(null);
+          return;
+        }
+        setEnrichProgress({ done: enrichedIdsRef.current.size, total: merged.length });
+      } catch {
+        // Non-fatal: mark batch done and continue enriching remaining apps
+        for (const item of batch) {
+          enrichedIdsRef.current.add(item.id);
+        }
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 16));
     }
   }, []);
 
+  const loadApps = useCallback(
+    async (showSystem: boolean, forceRefresh = false) => {
+      const runId = ++enrichRunIdRef.current;
+      setListError(null);
+
+      if (!forceRefresh) {
+        const cached = getCachedInstalledApps(showSystem);
+        if (cached) {
+          appsRef.current = cached.apps;
+          enrichedIdsRef.current = cached.enrichedIds;
+          setApps(cached.apps);
+          setIsLoadingList(false);
+          if (cached.enrichedIds.size < cached.apps.length) {
+            void runBackgroundEnrichment(runId, showSystem);
+          } else {
+            setEnrichProgress(null);
+          }
+          return;
+        }
+      }
+
+      setIsLoadingList(true);
+      setEnrichProgress(null);
+      try {
+        const list = await listInstalledApps(showSystem, forceRefresh);
+        if (enrichRunIdRef.current !== runId) return;
+
+        const cachedAfter = getCachedInstalledApps(showSystem);
+        const alreadyEnriched = cachedAfter?.enrichedIds ?? new Set<string>();
+        appsRef.current = list;
+        enrichedIdsRef.current = alreadyEnriched;
+        setApps(list);
+        setIsLoadingList(false);
+
+        if (alreadyEnriched.size < list.length) {
+          void runBackgroundEnrichment(runId, showSystem);
+        }
+      } catch (err) {
+        if (enrichRunIdRef.current !== runId) return;
+        setListError(err instanceof Error ? err.message : String(err));
+        setIsLoadingList(false);
+      }
+    },
+    [runBackgroundEnrichment]
+  );
+
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      enrichRunIdRef.current += 1;
+      setEnrichProgress(null);
+      return;
+    }
     setStage('list');
     setActiveApp(null);
     setUninstallResult(null);
@@ -168,7 +268,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
     setSelectedIds(new Set());
     setCleanupResult(null);
     setPermanentDelete(false);
-    void loadApps(includeSystem);
+    void loadApps(includeSystem, false);
   }, [isOpen, includeSystem, loadApps]);
 
   useEffect(() => {
@@ -198,6 +298,8 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
       }),
     [apps, searchQuery, sortField, onlyLarge, onlyUnused, includeSystem]
   );
+
+  filteredAppsRef.current = filteredApps;
 
   const footprintTotals = useMemo(() => {
     let totalBytes = 0;
@@ -240,7 +342,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
     setCleanupResult(null);
     setPermanentDelete(false);
     if (refresh) {
-      await loadApps(includeSystem);
+      await loadApps(includeSystem, true);
     }
   };
 
@@ -268,7 +370,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
       setLeftovers(discovered);
       setSelectedIds(getDefaultSelectedLeftoverIds(discovered));
       setStage('leftovers');
-      void loadApps(includeSystem);
+      void loadApps(includeSystem, true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onShowToast?.(`卸载执行失败：${msg}`);
@@ -381,7 +483,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
           `已清理 ${result.succeededIds.length} 项，另有 ${result.failedItems.length} 项需要处理`
         );
       }
-      void loadApps(includeSystem);
+      void loadApps(includeSystem, true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onShowToast?.(`清理执行失败：${msg}`);
@@ -607,7 +709,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => void loadApps(includeSystem)}
+                onClick={() => void loadApps(includeSystem, true)}
                 disabled={isLoadingList}
                 className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors disabled:opacity-50"
               >
@@ -642,6 +744,18 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                     {formatBytes(footprintTotals.cacheBytes)}
                   </strong>
                 </span>
+                {enrichProgress && (
+                  <>
+                    <span>·</span>
+                    <span
+                      data-testid="uninstaller-enrich-indicator"
+                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400"
+                    >
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      后台补充图标与缓存 {enrichProgress.done}/{enrichProgress.total}
+                    </span>
+                  </>
+                )}
               </div>
               <div className="hidden md:flex items-center gap-1.5 text-slate-400 dark:text-slate-500">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
@@ -654,7 +768,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
               {isLoadingList ? (
                 <div className="h-full min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-slate-500 dark:text-slate-400">
                   <Loader2 className="w-6 h-6 animate-spin text-blue-500" />
-                  <p className="text-xs">正在读取已安装应用、图标与缓存占用…</p>
+                  <p className="text-xs">正在快速读取已安装应用列表…</p>
                 </div>
               ) : listError ? (
                 <div className="p-8 flex flex-col items-center justify-center text-center gap-3">
@@ -665,7 +779,7 @@ export const AppUninstallerModal: React.FC<AppUninstallerModalProps> = ({
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md">{listError}</p>
                   <button
                     type="button"
-                    onClick={() => void loadApps(includeSystem)}
+                    onClick={() => void loadApps(includeSystem, true)}
                     className="px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700"
                   >
                     重试读取

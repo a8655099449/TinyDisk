@@ -13,6 +13,7 @@ export interface InstalledApp {
   cacheSizeBytes: number;
   lastUsedAt: number | null;
   iconDataUrl: string;
+  iconSourcePath?: string;
   appCategory: AppCategory;
   installLocation: string;
   uninstallCommand: string;
@@ -23,6 +24,15 @@ export interface InstalledApp {
   isSystemComponent: boolean;
   isProtected: boolean;
   protectReason: string;
+}
+
+export interface AppEnrichmentPatch {
+  id: string;
+  appSizeBytes: number;
+  cacheSizeBytes: number;
+  estimatedSizeBytes: number;
+  lastUsedAt: number | null;
+  iconDataUrl: string;
 }
 
 export type LeftoverKind =

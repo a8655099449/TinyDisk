@@ -1,10 +1,10 @@
-use super::leftovers::{estimate_app_cache_and_usage, measure_path_size_bounded};
+use super::leftovers::{CacheDirIndex, measure_path_size_fast};
 use super::safety::{
     evaluate_protected_app, normalize_lexical_path, parse_uninstall_command,
     validate_deletable_fs_path, validate_deletable_registry_path,
 };
 use super::{
-    CleanupExecutionResult, CleanupFailedItem, InstalledApp, LeftoverItem,
+    AppEnrichmentPatch, CleanupExecutionResult, CleanupFailedItem, InstalledApp, LeftoverItem,
     UninstallExecutionResult,
 };
 use serde::{Deserialize, Serialize};
@@ -39,19 +39,25 @@ fn read_reg_u32(key: &RegKey, name: &str) -> Option<u32> {
     key.get_value::<u32, _>(name).ok()
 }
 
-fn resolve_icon_source_path(display_icon: &str, install_location: &str) -> String {
-    let icon_candidate = display_icon
+/// Pure string extraction of the icon file path from `DisplayIcon` (zero filesystem I/O).
+fn extract_display_icon_path(display_icon: &str) -> String {
+    display_icon
         .split(',')
         .next()
         .unwrap_or("")
         .trim()
-        .trim_matches('"');
-    if !icon_candidate.is_empty() && Path::new(icon_candidate).is_file() {
-        return icon_candidate.to_string();
+        .trim_matches('"')
+        .to_string()
+}
+
+fn resolve_icon_source_path(icon_hint: &str, install_location: &str) -> String {
+    let icon_candidate = extract_display_icon_path(icon_hint);
+    if !icon_candidate.is_empty() && Path::new(&icon_candidate).is_file() {
+        return icon_candidate;
     }
     if !install_location.trim().is_empty() {
         if let Ok(entries) = std::fs::read_dir(install_location) {
-            for entry in entries.flatten() {
+            for entry in entries.flatten().take(48) {
                 let p = entry.path();
                 if p.is_file() {
                     if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
@@ -77,51 +83,50 @@ fn system_time_to_ms(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
 }
 
-fn update_max_time(best: &mut Option<u64>, t: SystemTime) {
-    if let Some(ms) = system_time_to_ms(t) {
-        *best = Some(best.map_or(ms, |prev| prev.max(ms)));
-    }
-}
-
-fn estimate_exe_last_used_ms(icon_source: &str, install_location: &str) -> Option<u64> {
-    let mut best: Option<u64> = None;
-
-    if !icon_source.is_empty() {
-        let p = Path::new(icon_source);
-        if let Ok(meta) = std::fs::metadata(p) {
-            if let Ok(atime) = meta.accessed() {
-                update_max_time(&mut best, atime);
-            }
+/// Reads `C:\Windows\Prefetch` ONCE into an O(1) lookup map (`UPPERCASE_EXE_STEM -> mtime_ms`).
+fn build_prefetch_index() -> HashMap<String, u64> {
+    let mut map: HashMap<String, u64> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(r"C:\Windows\Prefetch") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let fname_os = entry.file_name();
+        let Some(fname) = fname_os.to_str() else {
+            continue;
+        };
+        let up = fname.to_ascii_uppercase();
+        if !up.ends_with(".PF") {
+            continue;
         }
-        // Check Windows Prefetch (if accessible) for real last launch timestamp
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            let prefix = format!("{}-", stem.to_ascii_uppercase());
-            if let Ok(entries) = std::fs::read_dir(r"C:\Windows\Prefetch") {
-                for entry in entries.flatten() {
-                    let fname_os = entry.file_name();
-                    if let Some(fname) = fname_os.to_str() {
-                        let up = fname.to_ascii_uppercase();
-                        if up.starts_with(&prefix) && up.ends_with(".PF") {
-                            if let Ok(meta) = entry.metadata() {
-                                if let Ok(mtime) = meta.modified() {
-                                    update_max_time(&mut best, mtime);
-                                }
+        let stem_part = match up.rfind('-') {
+            Some(idx) if idx > 0 => &up[..idx],
+            _ => continue,
+        };
+        let stem_no_exe = stem_part.strip_suffix(".EXE").unwrap_or(stem_part);
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(mtime) = meta.modified() {
+                if let Some(ms) = system_time_to_ms(mtime) {
+                    map.entry(stem_no_exe.to_string())
+                        .and_modify(|prev| {
+                            if ms > *prev {
+                                *prev = ms;
                             }
-                        }
-                    }
+                        })
+                        .or_insert(ms);
                 }
             }
         }
     }
+    map
+}
 
-    if best.is_none() && !install_location.is_empty() {
-        if let Ok(meta) = std::fs::metadata(install_location) {
-            if let Ok(atime) = meta.accessed() {
-                update_max_time(&mut best, atime);
-            }
-        }
+fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
     }
-    best
 }
 
 fn extract_windows_icons_batch(targets: &[(String, String)]) -> HashMap<String, String> {
@@ -143,7 +148,7 @@ fn extract_windows_icons_batch(targets: &[(String, String)]) -> HashMap<String, 
 
     let reqs: Vec<IconReq<'_>> = targets
         .iter()
-        .take(120)
+        .take(40)
         .filter(|(_, p)| !p.is_empty())
         .map(|(id, p)| IconReq {
             id: id.as_str(),
@@ -232,42 +237,41 @@ $res | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath '{}' -Encoding UTF8
     out_map
 }
 
-fn infer_install_location(raw_location: &str, display_icon: &str, uninstall_cmd: &str) -> String {
+fn infer_install_location_fast(raw_location: &str, display_icon: &str, uninstall_cmd: &str) -> String {
     let cleaned = raw_location.trim().trim_matches('"').trim_end_matches('\\');
-    if !cleaned.is_empty() && Path::new(cleaned).exists() {
+    if !cleaned.is_empty() {
         return cleaned.to_string();
     }
 
-    // Fallback 1: derive folder from DisplayIcon executable if safe
-    let icon_path = display_icon
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches('"');
+    // Fallback 1: pure lexical parent folder from DisplayIcon (no disk stat in Phase 1)
+    let icon_path = extract_display_icon_path(display_icon);
     if !icon_path.is_empty() {
-        if let Some(parent) = Path::new(icon_path).parent() {
-            if parent.exists() && validate_deletable_fs_path(parent).is_ok() {
+        if let Some(parent) = Path::new(&icon_path).parent() {
+            if validate_deletable_fs_path(parent).is_ok() {
                 return parent.to_string_lossy().into_owned();
             }
         }
     }
 
-    // Fallback 2: derive folder from UninstallString executable (excluding msiexec)
+    // Fallback 2: pure lexical parent folder from UninstallString executable (excluding msiexec)
     if let Some((exe, _)) = parse_uninstall_command(uninstall_cmd) {
         if !exe.to_ascii_lowercase().contains("msiexec") {
             if let Some(parent) = Path::new(&exe).parent() {
-                if parent.exists() && validate_deletable_fs_path(parent).is_ok() {
+                if validate_deletable_fs_path(parent).is_ok() {
                     return parent.to_string_lossy().into_owned();
                 }
             }
         }
     }
 
-    cleaned.to_string()
+    String::new()
 }
 
+/// Phase 1: Ultra-fast registry-only scan (< 50ms) with ZERO recursive file walks and ZERO PowerShell calls.
 pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp>, String> {
+    let prefetch_index = build_prefetch_index();
+    let cache_index = CacheDirIndex::build();
+
     let sources: [(HKEY, &str, &str, &str, u32); 3] = [
         (
             HKEY_LOCAL_MACHINE,
@@ -292,7 +296,7 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
         ),
     ];
 
-    let mut dedup: HashMap<String, (InstalledApp, String)> = HashMap::new();
+    let mut dedup: HashMap<String, InstalledApp> = HashMap::new();
 
     for (root_hkey, subkey_path, hive_prefix, hive_label, flags) in sources {
         let root = RegKey::predef(root_hkey);
@@ -330,27 +334,22 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
             let display_icon = read_reg_string(&app_key, "DisplayIcon");
             let raw_location = read_reg_string(&app_key, "InstallLocation");
             let install_location =
-                infer_install_location(&raw_location, &display_icon, &uninstall_command);
+                infer_install_location_fast(&raw_location, &display_icon, &uninstall_command);
 
-            let mut app_size_bytes = est_kb.saturating_mul(1024);
-            if app_size_bytes == 0
-                && !install_location.is_empty()
-                && validate_deletable_fs_path(Path::new(&install_location)).is_ok()
-            {
-                app_size_bytes = measure_path_size_bounded(Path::new(&install_location), 3_000);
-            }
+            let app_size_bytes = est_kb.saturating_mul(1024);
+            let icon_source_path = extract_display_icon_path(&display_icon);
 
-            let (cache_size_bytes, cache_last_used_ms) =
-                estimate_app_cache_and_usage(&display_name, &install_location, "");
-            let icon_source = resolve_icon_source_path(&display_icon, &install_location);
-            let exe_last_used_ms = estimate_exe_last_used_ms(&icon_source, &install_location);
-            let last_used_at = match (cache_last_used_ms, exe_last_used_ms) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
+            // Instant O(1) last-used lookup from pre-built Prefetch & CacheDir indexes
+            let prefetch_ms = if !icon_source_path.is_empty() {
+                Path::new(&icon_source_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|stem| prefetch_index.get(&stem.to_ascii_uppercase()).copied())
+            } else {
+                None
             };
-            let estimated_size_bytes = app_size_bytes.saturating_add(cache_size_bytes);
+            let cache_mtime_ms = cache_index.quick_last_used_ms(&display_name, &install_location, "");
+            let last_used_at = max_opt_u64(prefetch_ms, cache_mtime_ms);
 
             let (is_protected, app_category, protect_reason) = evaluate_protected_app(
                 &display_name,
@@ -377,11 +376,12 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
                 publisher,
                 version,
                 install_date,
-                estimated_size_bytes,
+                estimated_size_bytes: app_size_bytes,
                 app_size_bytes,
-                cache_size_bytes,
+                cache_size_bytes: 0,
                 last_used_at,
                 icon_data_url: String::new(),
+                icon_source_path,
                 app_category: app_category.to_string(),
                 install_location,
                 uninstall_command,
@@ -396,7 +396,7 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
 
             match dedup.entry(dedup_key) {
                 std::collections::hash_map::Entry::Occupied(mut occ) => {
-                    let (existing, existing_icon) = occ.get_mut();
+                    let existing = occ.get_mut();
                     let candidate_score =
                         (candidate.estimated_size_bytes > existing.estimated_size_bytes) as u8
                             + (!candidate.install_location.is_empty()
@@ -407,49 +407,136 @@ pub fn list_installed_apps_impl(include_system: bool) -> Result<Vec<InstalledApp
                                 as u8;
                     if candidate_score > 0 {
                         let keep_app = existing.app_size_bytes.max(candidate.app_size_bytes);
-                        let keep_cache = existing.cache_size_bytes.max(candidate.cache_size_bytes);
+                        let keep_last_used = max_opt_u64(existing.last_used_at, candidate.last_used_at);
+                        let keep_icon_src = if !candidate.icon_source_path.is_empty() {
+                            candidate.icon_source_path.clone()
+                        } else {
+                            existing.icon_source_path.clone()
+                        };
                         *existing = candidate;
                         existing.app_size_bytes = keep_app;
-                        existing.cache_size_bytes = keep_cache;
-                        existing.estimated_size_bytes = keep_app.saturating_add(keep_cache);
-                        if !icon_source.is_empty() {
-                            *existing_icon = icon_source;
+                        existing.estimated_size_bytes = keep_app;
+                        existing.last_used_at = keep_last_used;
+                        existing.icon_source_path = keep_icon_src;
+                    } else {
+                        existing.last_used_at = max_opt_u64(existing.last_used_at, candidate.last_used_at);
+                        if existing.icon_source_path.is_empty() && !candidate.icon_source_path.is_empty() {
+                            existing.icon_source_path = candidate.icon_source_path;
                         }
-                    } else if existing_icon.is_empty() && !icon_source.is_empty() {
-                        *existing_icon = icon_source;
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(vac) => {
-                    vac.insert((candidate, icon_source));
+                    vac.insert(candidate);
                 }
             }
         }
     }
 
-    let entries: Vec<(InstalledApp, String)> = dedup.into_values().collect();
-    let icon_reqs: Vec<(String, String)> = entries
-        .iter()
-        .filter(|(_, src)| !src.is_empty())
-        .map(|(app, src)| (app.id.clone(), src.clone()))
-        .collect();
-    let mut icon_map = extract_windows_icons_batch(&icon_reqs);
-
-    let mut apps: Vec<InstalledApp> = entries
-        .into_iter()
-        .map(|(mut app, _)| {
-            if let Some(data_url) = icon_map.remove(&app.id) {
-                app.icon_data_url = data_url;
-            }
-            app
-        })
-        .collect();
-
+    let mut apps: Vec<InstalledApp> = dedup.into_values().collect();
     apps.sort_unstable_by(|a, b| {
         b.estimated_size_bytes
             .cmp(&a.estimated_size_bytes)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
     Ok(apps)
+}
+
+/// Phase 2: Fast parallel background enrichment for a prioritized batch of apps (icons + cache size + missing body size).
+pub fn enrich_installed_apps_impl(apps: &[InstalledApp]) -> Vec<AppEnrichmentPatch> {
+    if apps.is_empty() {
+        return Vec::new();
+    }
+
+    let cache_index = CacheDirIndex::build();
+    let icon_reqs: Vec<(String, String)> = apps
+        .iter()
+        .filter(|app| app.icon_data_url.is_empty())
+        .filter_map(|app| {
+            let resolved = resolve_icon_source_path(&app.icon_source_path, &app.install_location);
+            if resolved.is_empty() {
+                None
+            } else {
+                Some((app.id.clone(), resolved))
+            }
+        })
+        .collect();
+
+    let mut icon_map: HashMap<String, String> = HashMap::new();
+    let mut size_results: HashMap<String, (u64, u64, Option<u64>)> = HashMap::new();
+
+    std::thread::scope(|scope| {
+        let icon_handle = scope.spawn(|| extract_windows_icons_batch(&icon_reqs));
+
+        let worker_count = 4usize.min(apps.len()).max(1);
+        let chunk_size = apps.len().div_ceil(worker_count);
+        let mut handles = Vec::with_capacity(worker_count);
+
+        for chunk in apps.chunks(chunk_size) {
+            let cache_ref = &cache_index;
+            handles.push(scope.spawn(move || {
+                let mut local_out: Vec<(String, u64, u64, Option<u64>)> =
+                    Vec::with_capacity(chunk.len());
+                for app in chunk {
+                    let mut app_bytes = app.app_size_bytes;
+                    if app_bytes == 0
+                        && !app.install_location.is_empty()
+                        && validate_deletable_fs_path(Path::new(&app.install_location)).is_ok()
+                    {
+                        app_bytes = measure_path_size_fast(Path::new(&app.install_location), 1_500, 90);
+                    }
+                    let (cache_bytes, cache_mtime_ms) = cache_ref.measure_cache_and_usage(
+                        &app.name,
+                        &app.install_location,
+                        "",
+                        1_200,
+                        75,
+                    );
+                    let exe_atime = if app.last_used_at.is_none() && !app.icon_source_path.is_empty()
+                    {
+                        std::fs::metadata(&app.icon_source_path)
+                            .ok()
+                            .and_then(|m| m.accessed().ok())
+                            .and_then(system_time_to_ms)
+                    } else {
+                        None
+                    };
+                    let last_used = max_opt_u64(max_opt_u64(app.last_used_at, cache_mtime_ms), exe_atime);
+                    local_out.push((app.id.clone(), app_bytes, cache_bytes, last_used));
+                }
+                local_out
+            }));
+        }
+
+        if let Ok(map) = icon_handle.join() {
+            icon_map = map;
+        }
+        for h in handles {
+            if let Ok(rows) = h.join() {
+                for (id, app_bytes, cache_bytes, last_used) in rows {
+                    size_results.insert(id, (app_bytes, cache_bytes, last_used));
+                }
+            }
+        }
+    });
+
+    apps.iter()
+        .map(|app| {
+            let (app_size_bytes, cache_size_bytes, last_used_at) = size_results
+                .remove(&app.id)
+                .unwrap_or((app.app_size_bytes, app.cache_size_bytes, app.last_used_at));
+            let icon_data_url = icon_map
+                .remove(&app.id)
+                .unwrap_or_else(|| app.icon_data_url.clone());
+            AppEnrichmentPatch {
+                id: app.id.clone(),
+                app_size_bytes,
+                cache_size_bytes,
+                estimated_size_bytes: app_size_bytes.saturating_add(cache_size_bytes),
+                last_used_at,
+                icon_data_url,
+            }
+        })
+        .collect()
 }
 
 pub fn run_standard_uninstall_impl(app: &InstalledApp) -> Result<UninstallExecutionResult, String> {

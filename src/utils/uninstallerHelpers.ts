@@ -1,5 +1,6 @@
 import type {
   AppCategory,
+  AppEnrichmentPatch,
   AppSortField,
   InstalledApp,
   LeftoverGroup,
@@ -350,4 +351,80 @@ export function getLeftoverKindLabel(kind: LeftoverItem['kind']): string {
 
 export function isFilesystemLeftover(kind: LeftoverItem['kind']): boolean {
   return kind === 'dir' || kind === 'file' || kind === 'shortcut';
+}
+
+/**
+ * Merges Phase-2 background enrichment patches (icons, cache size, missing body size, last-used time)
+ * into the live installed apps list without losing existing metadata.
+ */
+export function mergeAppEnrichmentPatches(
+  apps: InstalledApp[],
+  patches: AppEnrichmentPatch[]
+): InstalledApp[] {
+  if (patches.length === 0) return apps;
+  const byId = new Map<string, AppEnrichmentPatch>();
+  for (const patch of patches) {
+    byId.set(patch.id, patch);
+  }
+
+  let changed = false;
+  const next = apps.map((app) => {
+    const patch = byId.get(app.id);
+    if (!patch) return app;
+    changed = true;
+    const appSizeBytes = Math.max(app.appSizeBytes || 0, patch.appSizeBytes || 0);
+    const cacheSizeBytes = Math.max(app.cacheSizeBytes || 0, patch.cacheSizeBytes || 0);
+    const estimatedSizeBytes = Math.max(
+      patch.estimatedSizeBytes || 0,
+      appSizeBytes + cacheSizeBytes
+    );
+    const lastUsedAt =
+      patch.lastUsedAt && app.lastUsedAt
+        ? Math.max(patch.lastUsedAt, app.lastUsedAt)
+        : patch.lastUsedAt ?? app.lastUsedAt;
+    const iconDataUrl = patch.iconDataUrl || app.iconDataUrl;
+    return {
+      ...app,
+      appSizeBytes,
+      cacheSizeBytes,
+      estimatedSizeBytes,
+      lastUsedAt,
+      iconDataUrl,
+    };
+  });
+
+  return changed ? next : apps;
+}
+
+/**
+ * Picks the next batch of unenriched apps, strictly prioritizing currently filtered/visible apps
+ * (e.g., matching the user's active search query) before falling back to the rest of the list.
+ */
+export function pickNextEnrichmentBatch(
+  filteredApps: InstalledApp[],
+  allApps: InstalledApp[],
+  enrichedIds: ReadonlySet<string>,
+  batchSize = 20
+): InstalledApp[] {
+  if (batchSize <= 0) return [];
+  const batch: InstalledApp[] = [];
+  const seen = new Set<string>();
+
+  for (const app of filteredApps) {
+    if (batch.length >= batchSize) return batch;
+    if (!enrichedIds.has(app.id) && !seen.has(app.id)) {
+      seen.add(app.id);
+      batch.push(app);
+    }
+  }
+
+  for (const app of allApps) {
+    if (batch.length >= batchSize) return batch;
+    if (!enrichedIds.has(app.id) && !seen.has(app.id)) {
+      seen.add(app.id);
+      batch.push(app);
+    }
+  }
+
+  return batch;
 }

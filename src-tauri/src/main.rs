@@ -3271,6 +3271,7 @@ fn main() {
             permanently_delete_items,
             archive_and_clean_path,
             uninstaller::list_installed_apps,
+            uninstaller::enrich_installed_apps,
             uninstaller::run_standard_uninstall,
             uninstaller::scan_app_leftovers,
             uninstaller::clean_app_leftovers,

@@ -12,6 +12,8 @@ import {
   getRegistryHiveLabel,
   groupLeftoversByCategory,
   isLongUnusedApp,
+  mergeAppEnrichmentPatches,
+  pickNextEnrichmentBatch,
   summarizeSelectedLeftovers,
 } from './uninstallerHelpers';
 
@@ -297,3 +299,70 @@ test('formatInstallDate and getRegistryHiveLabel format metadata cleanly', () =>
   assert.equal(getRegistryHiveLabel('HKCU'), '当前用户');
   assert.equal(getRegistryHiveLabel('macOS'), 'macOS');
 });
+
+test('pickNextEnrichmentBatch prioritizes filtered apps first, skips enriched, and respects batchSize', () => {
+  // User searches for Tiny Helper (app-3) while app-1 is already enriched
+  const filtered = [SAMPLE_APPS[2]];
+  const enriched = new Set<string>(['app-1']);
+
+  const batch = pickNextEnrichmentBatch(filtered, SAMPLE_APPS, enriched, 2);
+  assert.deepEqual(
+    batch.map((item) => item.id),
+    ['app-3', 'app-2']
+  );
+
+  // Deduplicates when filtered overlaps allApps and respects zero batchSize
+  const fullBatch = pickNextEnrichmentBatch(
+    [SAMPLE_APPS[2], SAMPLE_APPS[2]],
+    SAMPLE_APPS,
+    enriched,
+    10
+  );
+  assert.deepEqual(
+    fullBatch.map((item) => item.id),
+    ['app-3', 'app-2', 'app-sys']
+  );
+  assert.deepEqual(pickNextEnrichmentBatch(filtered, SAMPLE_APPS, enriched, 0), []);
+});
+
+test('mergeAppEnrichmentPatches merges icons, cache/body sizes, and latest lastUsedAt cleanly', () => {
+  const newerTs = NOW_MS - DAY_MS;
+  const olderTs = NOW_MS - 30 * DAY_MS;
+  const merged = mergeAppEnrichmentPatches(SAMPLE_APPS, [
+    {
+      id: 'app-1',
+      appSizeBytes: 250 * 1024 * 1024,
+      cacheSizeBytes: 180 * 1024 * 1024,
+      estimatedSizeBytes: 430 * 1024 * 1024,
+      lastUsedAt: olderTs, // older than existing NOW_MS - 3d; should keep newer existing timestamp
+      iconDataUrl: 'data:image/png;base64,AAA',
+    },
+    {
+      id: 'app-sys',
+      appSizeBytes: 25 * 1024 * 1024,
+      cacheSizeBytes: 5 * 1024 * 1024,
+      estimatedSizeBytes: 30 * 1024 * 1024,
+      lastUsedAt: newerTs, // replaces null
+      iconDataUrl: 'data:image/png;base64,BBB',
+    },
+  ]);
+
+  const app1 = merged.find((a) => a.id === 'app-1')!;
+  assert.equal(app1.appSizeBytes, 250 * 1024 * 1024);
+  assert.equal(app1.cacheSizeBytes, 180 * 1024 * 1024);
+  assert.equal(app1.estimatedSizeBytes, 430 * 1024 * 1024);
+  assert.equal(app1.lastUsedAt, NOW_MS - 3 * DAY_MS);
+  assert.equal(app1.iconDataUrl, 'data:image/png;base64,AAA');
+
+  const appSys = merged.find((a) => a.id === 'app-sys')!;
+  assert.equal(appSys.cacheSizeBytes, 5 * 1024 * 1024);
+  assert.equal(appSys.estimatedSizeBytes, 30 * 1024 * 1024);
+  assert.equal(appSys.lastUsedAt, newerTs);
+  assert.equal(appSys.iconDataUrl, 'data:image/png;base64,BBB');
+
+  // Untouched app reference is preserved
+  assert.strictEqual(merged[1], SAMPLE_APPS[1]);
+  // Empty patches returns original array reference
+  assert.strictEqual(mergeAppEnrichmentPatches(SAMPLE_APPS, []), SAMPLE_APPS);
+});
+

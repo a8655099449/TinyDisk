@@ -1,4 +1,5 @@
 import type {
+  AppEnrichmentPatch,
   CleanupExecutionResult,
   CleanupFailedItem,
   InstalledApp,
@@ -451,30 +452,99 @@ function buildInitialMockLeftovers(): Record<string, LeftoverItem[]> {
 let mockAppsState: InstalledApp[] = buildInitialMockApps();
 let mockLeftoversState: Record<string, LeftoverItem[]> = buildInitialMockLeftovers();
 
+interface SessionAppsCacheEntry {
+  apps: InstalledApp[];
+  enrichedIds: Set<string>;
+}
+
+const sessionAppsCache = new Map<boolean, SessionAppsCacheEntry>();
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function getCachedInstalledApps(includeSystem = false): SessionAppsCacheEntry | null {
+  const entry = sessionAppsCache.get(includeSystem);
+  if (!entry) return null;
+  return {
+    apps: entry.apps.map((app) => ({ ...app })),
+    enrichedIds: new Set(entry.enrichedIds),
+  };
+}
+
+export function updateCachedInstalledApps(
+  includeSystem: boolean,
+  apps: InstalledApp[],
+  enrichedIds: ReadonlySet<string>
+): void {
+  sessionAppsCache.set(includeSystem, {
+    apps: apps.map((app) => ({ ...app })),
+    enrichedIds: new Set(enrichedIds),
+  });
+}
+
+export function invalidateUninstallerCache(): void {
+  sessionAppsCache.clear();
 }
 
 export function resetWebUninstallerMockState(): void {
   mockAppsState = buildInitialMockApps();
   mockLeftoversState = buildInitialMockLeftovers();
+  sessionAppsCache.clear();
 }
 
-export async function listInstalledApps(includeSystem = false): Promise<InstalledApp[]> {
+export async function listInstalledApps(
+  includeSystem = false,
+  forceRefresh = false
+): Promise<InstalledApp[]> {
+  if (!forceRefresh) {
+    const cached = getCachedInstalledApps(includeSystem);
+    if (cached) {
+      return cached.apps;
+    }
+  }
   if (isTauriDesktop()) {
-    return invokeUninstaller<InstalledApp[]>('list_installed_apps', {
+    const fresh = await invokeUninstaller<InstalledApp[]>('list_installed_apps', {
       includeSystem,
     });
+    updateCachedInstalledApps(includeSystem, fresh, new Set());
+    return fresh;
   }
-  await delay(140);
-  return mockAppsState
+  await delay(60);
+  const mockList = mockAppsState
     .filter((app) => includeSystem || !app.isSystemComponent)
     .map((app) => ({ ...app }));
+  updateCachedInstalledApps(
+    includeSystem,
+    mockList,
+    new Set(mockList.map((app) => app.id))
+  );
+  return mockList;
+}
+
+export async function enrichInstalledApps(
+  apps: InstalledApp[]
+): Promise<AppEnrichmentPatch[]> {
+  if (apps.length === 0) return [];
+  if (isTauriDesktop()) {
+    return invokeUninstaller<AppEnrichmentPatch[]>('enrich_installed_apps', {
+      apps,
+    });
+  }
+  return apps.map((app) => ({
+    id: app.id,
+    appSizeBytes: app.appSizeBytes,
+    cacheSizeBytes: app.cacheSizeBytes,
+    estimatedSizeBytes: app.estimatedSizeBytes,
+    lastUsedAt: app.lastUsedAt,
+    iconDataUrl: app.iconDataUrl,
+  }));
 }
 
 export async function runStandardUninstall(
   app: InstalledApp
 ): Promise<UninstallExecutionResult> {
+  invalidateUninstallerCache();
   if (isTauriDesktop()) {
     return invokeUninstaller<UninstallExecutionResult>('run_standard_uninstall', {
       app,
@@ -528,6 +598,7 @@ export async function cleanAppLeftovers(
   permanent = false,
   elevate = false
 ): Promise<CleanupExecutionResult> {
+  invalidateUninstallerCache();
   if (isTauriDesktop()) {
     return invokeUninstaller<CleanupExecutionResult>('clean_app_leftovers', {
       items,
@@ -574,6 +645,7 @@ export async function forceUninstallApp(
   permanent = false,
   elevate = false
 ): Promise<CleanupExecutionResult> {
+  invalidateUninstallerCache();
   if (isTauriDesktop()) {
     return invokeUninstaller<CleanupExecutionResult>('force_uninstall_app', {
       app,
