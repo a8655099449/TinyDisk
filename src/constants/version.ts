@@ -2,7 +2,7 @@ import { isTauriDesktop } from '../services/scannerAdapter';
 import { isWebCompatibilityMode } from '../utils/safeStorage';
 
 export const APP_NAME = 'TinyDisk';
-export const APP_VERSION = '0.1.3';
+export const APP_VERSION = '0.1.4';
 
 const envRepo =
   typeof import.meta !== 'undefined' &&
